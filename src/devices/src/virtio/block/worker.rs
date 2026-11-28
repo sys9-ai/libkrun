@@ -73,7 +73,7 @@ pub struct BlockWorker {
     pub(super) device_queue: DeviceQueue,
     interrupt: InterruptTransport,
     mem: GuestMemoryMmap,
-    disk: DiskProperties,
+    pub(super) disk: DiskProperties,
     stop_fd: EventFd,
 }
 

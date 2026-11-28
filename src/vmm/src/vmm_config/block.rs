@@ -35,6 +35,18 @@ pub struct BlockDeviceConfig {
     pub sync_mode: SyncMode,
 }
 
+/// A block device, in the order that attaches it and so names it in the guest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BlockConfig {
+    Disk(BlockDeviceConfig),
+    /// An empty slot a disk is bound to after boot (see `Block::new_slot`).
+    #[cfg(target_os = "linux")]
+    Slot {
+        block_id: String,
+        logical_block_size: u32,
+    },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BlockRootConfig {
     pub device: String,
@@ -54,9 +66,17 @@ impl BlockBuilder {
         }
     }
 
-    pub fn insert(&mut self, config: BlockDeviceConfig) -> Result<()> {
-        let block_dev = Arc::new(Mutex::new(Self::create_block(config)?));
-        self.list.push_back(block_dev);
+    pub fn insert(&mut self, config: BlockConfig) -> Result<()> {
+        let block = match config {
+            BlockConfig::Disk(config) => Self::create_block(config)?,
+            #[cfg(target_os = "linux")]
+            BlockConfig::Slot {
+                block_id,
+                logical_block_size,
+            } => Block::new_slot(block_id, logical_block_size)
+                .map_err(BlockConfigError::CreateBlockDevice)?,
+        };
+        self.list.push_back(Arc::new(Mutex::new(block)));
         Ok(())
     }
 

@@ -20,6 +20,8 @@ use std::result;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
 
+#[cfg(target_os = "linux")]
+use imago::null::Null;
 use imago::{
     file::File as ImagoFile, qcow2::Qcow2, raw::Raw, vmdk::Vmdk, DynStorage, FormatDriverBuilder,
     PermissiveImplicitOpenGate, Storage, StorageOpenOptions, SyncFormatAccess,
@@ -75,7 +77,17 @@ pub(super) struct RawBlock {
 
 #[cfg(target_os = "linux")]
 impl RawBlock {
-    fn new(file: &File, open: &OpenOptions) -> io::Result<Self> {
+    /// Discards through a new description of `file`'s device, opened with
+    /// `open`. A dup would share f_wb_err: an advisory trim must not consume
+    /// a guest flush error.
+    fn reopen(file: &File, open: &OpenOptions) -> io::Result<Self> {
+        // Reopen the pinned inode, including its access mode.
+        Self::new(open.open(format!("/proc/self/fd/{}", file.as_raw_fd()))?)
+    }
+
+    /// Discards through `file` itself. See [`Block::bind`] for when sharing
+    /// its description with the guest's requests is sound.
+    fn new(file: File) -> io::Result<Self> {
         nix::ioctl_read_bad!(blksszget, libc::BLKSSZGET, libc::c_int);
         let mut bytes = 0;
         // SAFETY: BLKSSZGET writes one integer on a live block device.
@@ -88,11 +100,13 @@ impl RawBlock {
             ));
         }
         Ok(Self {
-            // Reopen the pinned inode, including its access mode. A dup shares
-            // f_wb_err: an advisory trim must not consume a guest flush error.
-            file: open.open(format!("/proc/self/fd/{}", file.as_raw_fd()))?,
+            file,
             sectors_per_block: bytes / SECTOR_SIZE,
         })
+    }
+
+    fn logical_block_bytes(&self) -> u64 {
+        self.sectors_per_block * SECTOR_SIZE
     }
 
     fn discard(&self, start: u64, end: u64) -> io::Result<()> {
@@ -123,6 +137,42 @@ impl RawBlock {
 }
 
 type Image = SyncFormatAccess<Box<dyn DynStorage>>;
+
+/// Opens the image `format` over `storage`.
+fn open_image(
+    storage: Box<dyn DynStorage>,
+    format: &ImageType,
+    writable: bool,
+) -> io::Result<Image> {
+    match format {
+        ImageType::Qcow2 => {
+            let mut qcow2 =
+                Qcow2::<Box<dyn DynStorage>, Arc<imago::FormatAccess<_>>>::open_image_sync(
+                    storage, writable,
+                )?;
+            qcow2.open_implicit_dependencies_sync()?;
+            SyncFormatAccess::new(qcow2)
+        }
+        ImageType::Raw => SyncFormatAccess::new(Raw::<Box<dyn DynStorage>>::open_image_sync(
+            storage, writable,
+        )?),
+        ImageType::Vmdk => {
+            let vmdk = Vmdk::<Box<dyn DynStorage>, Arc<imago::FormatAccess<_>>>::builder(storage)
+                .open_sync(PermissiveImplicitOpenGate::default())?;
+            SyncFormatAccess::new(vmdk)
+        }
+    }
+}
+
+/// What a block device serves, and the properties the guest reads from it.
+struct Backing {
+    image: Image,
+    image_id: Vec<u8>,
+    #[cfg(target_os = "linux")]
+    raw_block: Option<Arc<RawBlock>>,
+    /// The guest's discard granularity, in bytes.
+    discard_alignment: usize,
+}
 
 /// The data segments of one request, and the bytes of each. Linux honors both,
 /// so a request carries at most MAX_REQUEST_BYTES (4 MiB, above the guest's
@@ -322,6 +372,8 @@ pub struct Block {
     cache_type: CacheType,
     disk_image: Arc<RwLock<Image>>,
     disk_image_id: Vec<u8>,
+    /// No disk is bound yet (see [`Block::new_slot`]).
+    is_empty_slot: bool,
     worker_thread: Option<JoinHandle<BlockWorker>>,
     paused_worker: Option<BlockWorker>,
     worker_stopfd: EventFd,
@@ -375,7 +427,7 @@ impl Block {
         let raw_block = if disk_image_format == ImageType::Raw
             && disk_image.metadata()?.file_type().is_block_device()
         {
-            Some(Arc::new(RawBlock::new(&disk_image, &open)?))
+            Some(Arc::new(RawBlock::reopen(&disk_image, &open)?))
         } else {
             None
         };
@@ -385,44 +437,79 @@ impl Block {
         let file = ImagoFile::open_sync(file_opts)?;
         let discard_alignment = file.discard_align();
         #[cfg(target_os = "linux")]
-        let discard_alignment = raw_block.as_ref().map_or(discard_alignment, |raw| {
-            (raw.sectors_per_block * SECTOR_SIZE) as usize
-        });
+        let discard_alignment = raw_block
+            .as_ref()
+            .map_or(discard_alignment, |raw| raw.logical_block_bytes() as usize);
 
-        let disk_image = match disk_image_format {
-            ImageType::Qcow2 => {
-                let mut qcow2 =
-                    Qcow2::<Box<dyn DynStorage>, Arc<imago::FormatAccess<_>>>::open_image_sync(
-                        Box::new(file),
-                        !is_disk_read_only,
-                    )?;
-                qcow2.open_implicit_dependencies_sync()?;
-                SyncFormatAccess::new(qcow2)?
-            }
-            ImageType::Raw => {
-                let raw = Raw::<Box<dyn DynStorage>>::open_image_sync(
-                    Box::new(file),
-                    !is_disk_read_only,
-                )?;
-                SyncFormatAccess::new(raw)?
-            }
-            ImageType::Vmdk => {
-                let vmdk = Vmdk::<Box<dyn DynStorage>, Arc<imago::FormatAccess<_>>>::builder(
-                    Box::new(file),
-                )
-                .open_sync(PermissiveImplicitOpenGate::default())?;
-                SyncFormatAccess::new(vmdk)?
-            }
+        let backing = Backing {
+            image: open_image(Box::new(file), &disk_image_format, !is_disk_read_only)?,
+            image_id: disk_image_id,
+            #[cfg(target_os = "linux")]
+            raw_block,
+            discard_alignment,
         };
+        Self::serving(
+            id,
+            partuuid,
+            cache_type,
+            backing,
+            is_disk_read_only,
+            sync_mode,
+        )
+    }
 
-        let disk_image = Arc::new(RwLock::new(disk_image));
+    /// Create an empty slot that a writable raw Linux block device is bound
+    /// to after boot, with [`Block::bind`].
+    ///
+    /// The guest driver reads a device's features and queue limits once, when
+    /// it probes the device at boot, but rereads its capacity on a config
+    /// change interrupt. The slot therefore advertises what such a device
+    /// added with direct I/O and full sync advertises, including the discard
+    /// granularity of `logical_block_size`, except that its capacity is zero.
+    /// Until a disk is bound, the guest can address no sector: every read and
+    /// write fails with VIRTIO_BLK_S_IOERR.
+    #[cfg(target_os = "linux")]
+    pub fn new_slot(id: String, logical_block_size: u32) -> io::Result<Block> {
+        if u64::from(logical_block_size) < SECTOR_SIZE || !logical_block_size.is_power_of_two() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid logical block size",
+            ));
+        }
+        let backing = Backing {
+            image: open_image(Box::new(Null::new(0)), &ImageType::Raw, true)?,
+            image_id: vec![0; VIRTIO_BLK_ID_BYTES as usize],
+            raw_block: None,
+            discard_alignment: logical_block_size as usize,
+        };
+        let mut slot = Self::serving(
+            id,
+            None,
+            CacheType::Writeback,
+            backing,
+            false,
+            SyncMode::Full,
+        )?;
+        slot.is_empty_slot = true;
+        Ok(slot)
+    }
+
+    fn serving(
+        id: String,
+        partuuid: Option<String>,
+        cache_type: CacheType,
+        backing: Backing,
+        is_disk_read_only: bool,
+        sync_mode: SyncMode,
+    ) -> io::Result<Block> {
+        let disk_image = Arc::new(RwLock::new(backing.image));
 
         let disk_properties = DiskProperties::new(
             disk_image.clone(),
-            disk_image_id.clone(),
+            backing.image_id.clone(),
             cache_type,
             #[cfg(target_os = "linux")]
-            raw_block.clone(),
+            backing.raw_block.clone(),
         )?;
 
         let mut avail_features = (1u64 << VIRTIO_F_VERSION_1)
@@ -446,7 +533,7 @@ impl Block {
             seg_max: SEG_MAX,
             max_discard_sectors: u32::MAX,
             max_discard_seg: 1,
-            discard_sector_alignment: discard_alignment as u32 / 512,
+            discard_sector_alignment: (backing.discard_alignment as u64 / SECTOR_SIZE) as u32,
             max_write_zeroes_sectors: u32::MAX,
             max_write_zeroes_seg: 1,
             write_zeroes_may_unmap: 1,
@@ -459,10 +546,11 @@ impl Block {
             config,
             disk: Some(disk_properties),
             #[cfg(target_os = "linux")]
-            raw_block,
+            raw_block: backing.raw_block,
             cache_type,
             disk_image,
-            disk_image_id,
+            disk_image_id: backing.image_id,
+            is_empty_slot: false,
             avail_features,
             acked_features: 0u64,
             device_state: DeviceState::Inactive,
@@ -470,6 +558,94 @@ impl Block {
             paused_worker: None,
             worker_stopfd: EventFd::new(EFD_NONBLOCK)?,
         })
+    }
+
+    /// Serve `disk` from this empty slot, and return its capacity in sectors.
+    /// The caller then signals a config change so the guest reads it.
+    ///
+    /// `disk` is a writable raw Linux block device, open read-write with
+    /// O_DIRECT like a disk added with direct I/O. It must hold the device's
+    /// exclusive claim (O_EXCL): the VMM cannot open the device itself, and
+    /// the claim must last while the guest can write, so the device keeps
+    /// this description until the VMM exits. Discards share it. Because it
+    /// holds the claim, BLKDISCARD drops the device's page cache itself
+    /// instead of failing with EBUSY, so a discard never syncs and cannot
+    /// consume a writeback error owed to a guest flush.
+    ///
+    /// The guest has already set up its queue from the slot, so a disk whose
+    /// discard granularity differs is refused. A refused disk leaves the slot
+    /// empty.
+    #[cfg(target_os = "linux")]
+    pub fn bind(&mut self, disk: File) -> io::Result<u64> {
+        if !self.is_empty_slot {
+            return Err(io::Error::other(format!(
+                "block device {} is not an empty slot",
+                self.id
+            )));
+        }
+        // SAFETY: F_GETFL only reads the status flags of a live descriptor.
+        let flags = unsafe { libc::fcntl(disk.as_raw_fd(), libc::F_GETFL) };
+        if flags == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        if flags & libc::O_ACCMODE != libc::O_RDWR
+            || flags & libc::O_DIRECT == 0
+            || !disk.metadata()?.file_type().is_block_device()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a bound disk must be a block device open read-write with O_DIRECT",
+            ));
+        }
+        let raw_block = Arc::new(RawBlock::new(disk.try_clone()?)?);
+        let discard_alignment = raw_block.logical_block_bytes();
+        let slot_alignment = u64::from(self.config.discard_sector_alignment) * SECTOR_SIZE;
+        if discard_alignment != slot_alignment {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "disk logical block size {discard_alignment} differs from slot {} ({slot_alignment})",
+                    self.id
+                ),
+            ));
+        }
+        let image_id = DiskProperties::build_disk_image_id(&disk);
+        let file_opts = StorageOpenOptions::new()
+            .write(true)
+            .filename(self.id.clone())
+            .direct(true);
+        let image = open_image(
+            Box::new(ImagoFile::from_open_file(disk, file_opts)?),
+            &ImageType::Raw,
+            true,
+        )?;
+        let disk = DiskProperties::new(
+            Arc::new(RwLock::new(image)),
+            image_id,
+            self.cache_type,
+            Some(raw_block.clone()),
+        )?;
+        if disk.nsectors() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a bound disk must not be empty",
+            ));
+        }
+
+        // Swap the backing while no request is in flight. Before activation,
+        // and after a reset, there is no worker and activation serves `disk`.
+        self.quiesce()?;
+        self.config.capacity = disk.nsectors();
+        self.disk_image = Arc::clone(&disk.file);
+        self.disk_image_id = disk.image_id.clone();
+        self.raw_block = Some(raw_block);
+        self.is_empty_slot = false;
+        match &mut self.paused_worker {
+            Some(worker) => worker.disk = disk,
+            None => self.disk = Some(disk),
+        }
+        self.resume()?;
+        Ok(self.config.capacity)
     }
 
     /// Provides the ID of this block device.
@@ -720,7 +896,7 @@ mod discard_tests {
             .open(&device.0)
             .unwrap();
         let mut discard_fd =
-            RawBlock::new(&data_fd, File::options().read(true).write(true)).unwrap();
+            RawBlock::reopen(&data_fd, File::options().read(true).write(true)).unwrap();
         data_fd.seek(SeekFrom::Start(4096)).unwrap();
         assert_eq!(discard_fd.file.stream_position().unwrap(), 0);
         // Preserve the two partial ends and trim the middle block, even before
@@ -750,5 +926,183 @@ mod discard_tests {
         file.read_exact_at(&mut data, (2 << 20) - 4096).unwrap();
         assert_eq!(data, [0; 4096]);
         assert_eq!(file.metadata().unwrap().len(), 2 << 20);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod slot_tests {
+    use super::*;
+    use crate::legacy::DummyIrqChip;
+    use crate::virtio::queue::tests::VirtQueue;
+    use crate::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
+    use std::os::unix::fs::FileExt;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+    use utils::tempfile::TempFile;
+    use vm_memory::{Bytes, GuestAddress};
+
+    #[test]
+    fn slot_advertises_a_writable_full_sync_disk_without_capacity() {
+        let image = TempFile::new().unwrap();
+        image.as_file().set_len(1 << 20).unwrap();
+        let disk = Block::new(
+            "disk".into(),
+            None,
+            CacheType::Writeback,
+            image.as_path().to_str().unwrap().into(),
+            ImageType::Raw,
+            false,
+            false,
+            SyncMode::Full,
+        )
+        .unwrap();
+        let slot = Block::new_slot("slot".into(), 4096).unwrap();
+        assert_eq!(slot.avail_features, disk.avail_features);
+        assert_eq!({ slot.config.capacity }, 0);
+        assert_eq!({ slot.config.discard_sector_alignment }, 8);
+    }
+
+    #[test]
+    fn a_refused_disk_leaves_the_slot_empty() {
+        let mut slot = Block::new_slot("slot".into(), 4096).unwrap();
+        let file = TempFile::new().unwrap();
+        for _ in 0..2 {
+            let buffered = File::options()
+                .read(true)
+                .write(true)
+                .open(file.as_path())
+                .unwrap();
+            let error = slot.bind(buffered).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        }
+        assert_eq!({ slot.config.capacity }, 0);
+    }
+
+    /// A loop device over a 2 MiB image whose first block holds `7`s.
+    struct Loop {
+        path: String,
+        _image: TempFile,
+    }
+
+    impl Loop {
+        fn new(sector_size: u32) -> Self {
+            let image = TempFile::new().unwrap();
+            image.as_file().set_len(2 << 20).unwrap();
+            image.as_file().write_all_at(&[7; 4096], 0).unwrap();
+            let bind = Command::new("losetup")
+                .args([
+                    "--find",
+                    "--show",
+                    "--sector-size",
+                    &sector_size.to_string(),
+                ])
+                .arg(image.as_path())
+                .output()
+                .unwrap();
+            assert!(bind.status.success());
+            Loop {
+                path: String::from_utf8(bind.stdout).unwrap().trim().into(),
+                _image: image,
+            }
+        }
+
+        fn open(&self, exclusive: bool) -> io::Result<File> {
+            let flags = libc::O_DIRECT | if exclusive { libc::O_EXCL } else { 0 };
+            File::options()
+                .read(true)
+                .write(true)
+                .custom_flags(flags)
+                .open(&self.path)
+        }
+    }
+
+    impl Drop for Loop {
+        fn drop(&mut self) {
+            let _ = Command::new("losetup").args(["-d", &self.path]).status();
+        }
+    }
+
+    /// Reads the first 4 KiB through an activated device's queue, as the
+    /// guest driver does, and returns the request status and data.
+    fn read_first_block(mem: &GuestMemoryMmap, queue: &VirtQueue, kick: &EventFd) -> (u8, Vec<u8>) {
+        let (header, data, status) = (
+            GuestAddress(0x10000),
+            GuestAddress(0x11000),
+            GuestAddress(0x12000),
+        );
+        // A request header of zeroes reads (VIRTIO_BLK_T_IN) from sector 0.
+        mem.write_slice(&[0; 16], header).unwrap();
+        mem.write_obj(0xffu8, status).unwrap();
+        let used = queue.used.idx.get();
+        let head = used * 3;
+        queue.dtable[head as usize].set(header.0, 16, VIRTQ_DESC_F_NEXT, head + 1);
+        queue.dtable[head as usize + 1].set(
+            data.0,
+            4096,
+            VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT,
+            head + 2,
+        );
+        queue.dtable[head as usize + 2].set(status.0, 1, VIRTQ_DESC_F_WRITE, 0);
+        queue.avail.ring[used as usize].set(head);
+        queue.avail.idx.set(used + 1);
+        kick.write(1).unwrap();
+        let start = Instant::now();
+        while queue.used.idx.get() == used {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "read was not answered"
+            );
+            std::thread::yield_now();
+        }
+        let mut bytes = vec![0; 4096];
+        mem.read_slice(&mut bytes, data).unwrap();
+        (mem.read_obj(status).unwrap(), bytes)
+    }
+
+    #[test]
+    #[ignore = "creates loop devices on a privileged Linux test host"]
+    fn an_active_slot_serves_the_bound_disk_and_keeps_its_claim() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x100000)]).unwrap();
+        let queue = VirtQueue::new(GuestAddress(0), &mem, 16);
+        let kick = Arc::new(EventFd::new(0).unwrap());
+        let mut slot = Block::new_slot("slot".into(), 4096).unwrap();
+        slot.activate(
+            mem.clone(),
+            InterruptTransport::new(DummyIrqChip::new().into(), "slot".into()).unwrap(),
+            vec![DeviceQueue::new(queue.create_queue(), kick.clone())],
+        )
+        .unwrap();
+        assert_eq!(
+            read_first_block(&mem, &queue, &kick).0 as u32,
+            VIRTIO_BLK_S_IOERR
+        );
+
+        let small = Loop::new(512);
+        let error = slot.bind(small.open(true).unwrap()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        assert_eq!(
+            read_first_block(&mem, &queue, &kick).0 as u32,
+            VIRTIO_BLK_S_IOERR
+        );
+
+        let disk = Loop::new(4096);
+        assert_eq!(
+            slot.bind(disk.open(true).unwrap()).unwrap(),
+            (2 << 20) / 512
+        );
+        let (status, data) = read_first_block(&mem, &queue, &kick);
+        assert_eq!(status as u32, VIRTIO_BLK_S_OK);
+        assert_eq!(data, [7; 4096]);
+        let error = slot.bind(disk.open(false).unwrap()).unwrap_err();
+        assert!(error.to_string().contains("not an empty slot"), "{error}");
+
+        // Only the VMM's exit may hand the disk back to its storage backend.
+        assert_eq!(
+            disk.open(true).unwrap_err().raw_os_error(),
+            Some(libc::EBUSY)
+        );
+        slot.reset();
+        drop(slot);
+        disk.open(true).unwrap();
     }
 }

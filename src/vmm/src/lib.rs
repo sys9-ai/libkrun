@@ -18,6 +18,8 @@ pub mod builder;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod checkpoint;
 pub(crate) mod device_manager;
+#[cfg(all(target_os = "linux", feature = "blk"))]
+pub mod disk_slot;
 /// Resource store for configured microVM resources.
 pub mod resources;
 /// Signal handling utilities.

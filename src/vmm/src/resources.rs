@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "blk")]
-use crate::vmm_config::block::{BlockBuilder, BlockConfigError, BlockDeviceConfig};
+use crate::vmm_config::block::{BlockBuilder, BlockConfig, BlockConfigError};
 use crate::vmm_config::external_kernel::ExternalKernel;
 use crate::vmm_config::firmware::FirmwareConfig;
 #[cfg(not(feature = "tee"))]
@@ -132,6 +132,9 @@ pub struct VmResources {
     pub restore_path: Option<PathBuf>,
     /// Private local checkpoint control socket.
     pub checkpoint_socket: Option<PathBuf>,
+    /// Private local socket that binds disks to empty block slots.
+    #[cfg(target_os = "linux")]
+    pub disk_slot_socket: Option<PathBuf>,
     pub restore_ready_socket: Option<PathBuf>,
     /// The vCpu and memory configuration for this microVM.
     vm_config: VmConfig,
@@ -330,7 +333,7 @@ impl VmResources {
     }
 
     #[cfg(feature = "blk")]
-    pub fn add_block_device(&mut self, config: BlockDeviceConfig) -> Result<BlockConfigError> {
+    pub fn add_block_device(&mut self, config: BlockConfig) -> Result<BlockConfigError> {
         self.block.insert(config)
     }
 
@@ -415,6 +418,8 @@ mod tests {
         VmResources {
             restore_path: None,
             checkpoint_socket: None,
+            #[cfg(target_os = "linux")]
+            disk_slot_socket: None,
             restore_ready_socket: None,
             vm_config: VmConfig::default(),
             firmware_config: None,

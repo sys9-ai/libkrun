@@ -223,6 +223,15 @@ impl MmioTransport {
         self.interrupt.event()
     }
 
+    /// Publish a change the device made to its configuration space while the
+    /// caller held this transport. The guest rereads the space on the
+    /// interrupt, and a read that spans the change retries because the
+    /// generation it reads before and after differs.
+    pub fn notify_config_change(&mut self) -> Result<(), crate::Error> {
+        self.config_generation = self.config_generation.wrapping_add(1);
+        self.interrupt.try_signal_config_change()
+    }
+
     pub fn locked_device(&self) -> MutexGuard<'_, dyn VirtioDevice + 'static> {
         self.device.lock().expect("Poisoned device lock")
     }

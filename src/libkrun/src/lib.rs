@@ -42,7 +42,7 @@ use vmm::resources::{
     VmResources, VsockConfig,
 };
 #[cfg(feature = "blk")]
-use vmm::vmm_config::block::{BlockDeviceConfig, BlockRootConfig};
+use vmm::vmm_config::block::{BlockConfig, BlockDeviceConfig, BlockRootConfig};
 #[cfg(not(feature = "tee"))]
 use vmm::vmm_config::external_kernel::{ExternalKernel, KernelFormat};
 #[cfg(not(feature = "tee"))]
@@ -147,7 +147,7 @@ struct ContextConfig {
     tsi_port_map: Option<HashMap<u16, u16>>,
     vsock_config: VsockConfig,
     #[cfg(feature = "blk")]
-    block_cfgs: Vec<BlockDeviceConfig>,
+    block_cfgs: Vec<BlockConfig>,
     #[cfg(feature = "blk")]
     root_block_cfg: Option<BlockDeviceConfig>,
     #[cfg(feature = "blk")]
@@ -251,7 +251,7 @@ impl ContextConfig {
     }
 
     #[cfg(feature = "blk")]
-    fn add_block_cfg(&mut self, block_cfg: BlockDeviceConfig) {
+    fn add_block_cfg(&mut self, block_cfg: BlockConfig) {
         self.block_cfgs.push(block_cfg);
     }
 
@@ -266,7 +266,7 @@ impl ContextConfig {
     }
 
     #[cfg(feature = "blk")]
-    fn get_block_cfg(&self) -> Vec<BlockDeviceConfig> {
+    fn get_block_cfg(&self) -> Vec<BlockConfig> {
         // For backwards compat, when cfgs is empty (the new API is not used), this needs to be
         // root and then data, in that order. Also for backwards compat, root/data are setters and
         // need to discard redundant calls. So we have simple setters above and fix up here.
@@ -275,7 +275,7 @@ impl ContextConfig {
         if self.block_cfgs.is_empty() {
             [&self.root_block_cfg, &self.data_block_cfg]
                 .into_iter()
-                .filter_map(|cfg| cfg.clone())
+                .filter_map(|cfg| cfg.clone().map(BlockConfig::Disk))
                 .collect()
         } else {
             self.block_cfgs.clone()
@@ -755,7 +755,7 @@ pub unsafe extern "C" fn krun_add_disk(
                 #[cfg(target_os = "macos")]
                 sync_mode: SyncMode::Relaxed,
             };
-            cfg.add_block_cfg(block_device_config);
+            cfg.add_block_cfg(BlockConfig::Disk(block_device_config));
         }
         Entry::Vacant(_) => return -libc::ENOENT,
     }
@@ -803,7 +803,7 @@ pub unsafe extern "C" fn krun_add_disk2(
                 #[cfg(target_os = "macos")]
                 sync_mode: SyncMode::Relaxed,
             };
-            cfg.add_block_cfg(block_device_config);
+            cfg.add_block_cfg(BlockConfig::Disk(block_device_config));
         }
         Entry::Vacant(_) => return -libc::ENOENT,
     }
@@ -855,11 +855,57 @@ pub unsafe extern "C" fn krun_add_disk3(
                 direct_io,
                 sync_mode,
             };
-            cfg.add_block_cfg(block_device_config);
+            cfg.add_block_cfg(BlockConfig::Disk(block_device_config));
         }
         Entry::Vacant(_) => return -libc::ENOENT,
     }
 
+    KRUN_SUCCESS
+}
+
+/// Adds an empty writable block slot, named and ordered like a disk added
+/// with `krun_add_disk3`. A writable raw Linux block device with the given
+/// logical block size is bound to it after boot through the socket set with
+/// `krun_set_disk_slot_socket`.
+#[allow(clippy::missing_safety_doc)]
+#[no_mangle]
+#[cfg(all(feature = "blk", target_os = "linux"))]
+pub unsafe extern "C" fn krun_add_disk_slot(
+    ctx_id: u32,
+    c_block_id: *const c_char,
+    logical_block_size: u32,
+) -> i32 {
+    let block_id = match CStr::from_ptr(c_block_id).to_str() {
+        Ok(block_id) => block_id,
+        Err(_) => return -libc::EINVAL,
+    };
+    match CTX_MAP.lock().unwrap().entry(ctx_id) {
+        Entry::Occupied(mut ctx_cfg) => ctx_cfg.get_mut().add_block_cfg(BlockConfig::Slot {
+            block_id: block_id.to_string(),
+            logical_block_size,
+        }),
+        Entry::Vacant(_) => return -libc::ENOENT,
+    }
+    KRUN_SUCCESS
+}
+
+/// Configures the private local socket that binds disks to empty block slots.
+#[allow(clippy::missing_safety_doc)]
+#[no_mangle]
+#[cfg(all(feature = "blk", target_os = "linux"))]
+pub unsafe extern "C" fn krun_set_disk_slot_socket(ctx_id: u32, path: *const c_char) -> i32 {
+    if path.is_null() {
+        return -libc::EINVAL;
+    }
+    let path = match unsafe { CStr::from_ptr(path) }.to_str() {
+        Ok(path) if !path.is_empty() => PathBuf::from(path),
+        _ => return -libc::EINVAL,
+    };
+    let mut contexts = CTX_MAP.lock().unwrap();
+    let Some(context) = contexts.get_mut(&ctx_id) else {
+        return -libc::ENOENT;
+    };
+    context.vmr.disk_slot_socket = Some(path);
     KRUN_SUCCESS
 }
 
@@ -2895,6 +2941,21 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
         };
         if let Err(error) = event_manager.add_subscriber(Arc::new(Mutex::new(endpoint))) {
             error!("Checkpoint control event registration: {error:?}");
+            return -libc::EINVAL;
+        }
+    }
+
+    #[cfg(all(feature = "blk", target_os = "linux"))]
+    if let Some(path) = &ctx_cfg.vmr.disk_slot_socket {
+        let endpoint = match vmm::disk_slot::DiskSlotEndpoint::bind(path, _vmm.clone()) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                error!("Disk slot socket: {error}");
+                return -libc::EINVAL;
+            }
+        };
+        if let Err(error) = event_manager.add_subscriber(Arc::new(Mutex::new(endpoint))) {
+            error!("Disk slot event registration: {error:?}");
             return -libc::EINVAL;
         }
     }

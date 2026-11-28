@@ -289,6 +289,36 @@ int32_t krun_add_disk2(uint32_t ctx_id,
                        uint32_t sync_mode);
 
 /**
+ * Linux only. Adds an empty writable block slot, named and ordered like a disk added with
+ * krun_add_disk3. It advertises what a writable raw block device added with direct I/O and
+ * KRUN_SYNC_FULL advertises, but with no capacity until a disk is bound to it after boot.
+ *
+ * Binding: connect to the socket set with krun_set_disk_slot_socket and send the line
+ * "bind <block_id>\n" together with one descriptor (SCM_RIGHTS) of the block device, open
+ * read-write with O_DIRECT and O_EXCL. The reply is "OK <sectors>\n" or "ERROR <reason>\n".
+ * The VMM keeps the descriptor, and so the exclusive claim, until it exits. A device whose
+ * logical block size differs from the slot's is refused.
+ *
+ * Arguments:
+ *  "ctx_id"             - the configuration context ID.
+ *  "block_id"           - a null-terminated string representing the partition.
+ *  "logical_block_size" - the logical block size in bytes of the disks the slot accepts.
+ *
+ * Returns:
+ *  Zero on success or a negative error number on failure.
+ */
+int32_t krun_add_disk_slot(uint32_t ctx_id, const char *block_id, uint32_t logical_block_size);
+
+/**
+ * Linux only. Configures the private local socket that binds disks to the slots added with
+ * krun_add_disk_slot. See krun_add_disk_slot for the protocol.
+ *
+ * Returns:
+ *  Zero on success or a negative error number on failure.
+ */
+int32_t krun_set_disk_slot_socket(uint32_t ctx_id, const char *socket_path);
+
+/**
  * NO LONGER SUPPORTED. DO NOT USE.
  *
  * Configures the mapped volumes for the microVM. Only supported on macOS, on Linux use
