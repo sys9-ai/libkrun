@@ -311,7 +311,9 @@ int32_t krun_add_disk_slot(uint32_t ctx_id, const char *block_id, uint32_t logic
 
 /**
  * Linux only. Configures the private local socket that binds disks to the slots added with
- * krun_add_disk_slot. See krun_add_disk_slot for the protocol.
+ * krun_add_disk_slot. See krun_add_disk_slot for the protocol. The VMM serves each connection
+ * on its event loop; once the caller has bound every disk it will, it should unlink the path,
+ * which leaves the remaining slots unbindable and the endpoint unreachable.
  *
  * Returns:
  *  Zero on success or a negative error number on failure.

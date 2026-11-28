@@ -20,6 +20,8 @@ pub mod checkpoint;
 pub(crate) mod device_manager;
 #[cfg(all(target_os = "linux", feature = "blk"))]
 pub mod disk_slot;
+#[cfg(target_os = "linux")]
+mod private_socket;
 /// Resource store for configured microVM resources.
 pub mod resources;
 /// Signal handling utilities.

@@ -497,10 +497,7 @@ pub struct CheckpointEndpoint {
 
 impl CheckpointEndpoint {
     pub fn bind(path: &Path, vmm: Arc<Mutex<Vmm>>) -> io::Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
-        let listener = UnixListener::bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        listener.set_nonblocking(true)?;
+        let listener = crate::private_socket::bind_listener(path)?;
         Ok(Self { listener, vmm })
     }
 

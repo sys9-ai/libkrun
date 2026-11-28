@@ -7,6 +7,11 @@
 //! message, then reads `OK <sectors>\n` or `ERROR <reason>\n`. The VMM never
 //! opens a path for a bound disk, so the client both chooses the device and
 //! proves its ownership; [`Block::bind`] states what the descriptor must be.
+//!
+//! A connection is served on the event-manager thread with a blocking read,
+//! which only the VMM's own client, sending at once, can reach. That client
+//! unlinks the socket once it has bound its disks, so for the rest of the VM's
+//! life no unused slot can be bound and no connection can delay device events.
 use std::fs::File;
 use std::io::{self, IoSliceMut, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -35,10 +40,7 @@ pub struct DiskSlotEndpoint {
 
 impl DiskSlotEndpoint {
     pub fn bind(path: &Path, vmm: Arc<Mutex<Vmm>>) -> io::Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
-        let listener = UnixListener::bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        listener.set_nonblocking(true)?;
+        let listener = crate::private_socket::bind_listener(path)?;
         Ok(Self { listener, vmm })
     }
 
