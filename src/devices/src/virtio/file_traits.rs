@@ -16,6 +16,28 @@ use super::bindings::{off64_t, pread64, preadv64, pwrite64, pwritev64};
 #[cfg(feature = "blk")]
 use super::block::device::DiskProperties;
 
+/// Runs a host I/O call that returns a byte count or -1, again for as long as a
+/// signal interrupts it. EINTR means the call transferred nothing, so repeating
+/// it is exact.
+///
+/// The VMM's threads take signals the guest never sent: a VM pause stops the
+/// whole process with SIGSTOP, and a host FUSE filesystem such as JuiceFS
+/// answers the interrupt that this raises by failing a write that was waiting.
+/// Passing that EINTR on would fail the guest's write, or the page writeback
+/// that its later sync then reports, although nothing interrupted the guest.
+pub(crate) fn retry_interrupted(mut call: impl FnMut() -> isize) -> Result<usize> {
+    loop {
+        let ret = call();
+        if ret >= 0 {
+            return Ok(ret as usize);
+        }
+        let error = Error::last_os_error();
+        if error.kind() != ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 /// A trait for setting the size of a file.
 /// This is equivalent to File's `set_len` method, but
 /// wrapped in a trait so that it can be implemented for
@@ -226,18 +248,13 @@ macro_rules! volatile_impl {
             fn read_volatile(&mut self, slice: VolatileSlice) -> Result<usize> {
                 // Safe because only bytes inside the slice are accessed and the kernel is expected
                 // to handle arbitrary memory for I/O.
-                let ret = unsafe {
+                retry_interrupted(|| unsafe {
                     read(
                         self.as_raw_fd(),
                         slice.ptr_guard_mut().as_ptr() as *mut c_void,
                         slice.len(),
                     )
-                };
-                if ret >= 0 {
-                    Ok(ret as usize)
-                } else {
-                    Err(Error::last_os_error())
-                }
+                })
             }
 
             fn read_vectored_volatile(&mut self, bufs: &[VolatileSlice]) -> Result<usize> {
@@ -255,29 +272,21 @@ macro_rules! volatile_impl {
 
                 // Safe because only bytes inside the buffers are accessed and the kernel is
                 // expected to handle arbitrary memory for I/O.
-                let ret = unsafe { readv(self.as_raw_fd(), &iovecs[0], iovecs.len() as c_int) };
-                if ret >= 0 {
-                    Ok(ret as usize)
-                } else {
-                    Err(Error::last_os_error())
-                }
+                retry_interrupted(|| unsafe {
+                    readv(self.as_raw_fd(), &iovecs[0], iovecs.len() as c_int)
+                })
             }
 
             fn write_volatile(&mut self, slice: VolatileSlice) -> Result<usize> {
                 // Safe because only bytes inside the slice are accessed and the kernel is expected
                 // to handle arbitrary memory for I/O.
-                let ret = unsafe {
+                retry_interrupted(|| unsafe {
                     write(
                         self.as_raw_fd(),
                         slice.ptr_guard().as_ptr() as *const c_void,
                         slice.len(),
                     )
-                };
-                if ret >= 0 {
-                    Ok(ret as usize)
-                } else {
-                    Err(Error::last_os_error())
-                }
+                })
             }
 
             fn write_vectored_volatile(&mut self, bufs: &[VolatileSlice]) -> Result<usize> {
@@ -295,12 +304,9 @@ macro_rules! volatile_impl {
 
                 // Safe because only bytes inside the buffers are accessed and the kernel is
                 // expected to handle arbitrary memory for I/O.
-                let ret = unsafe { writev(self.as_raw_fd(), &iovecs[0], iovecs.len() as c_int) };
-                if ret >= 0 {
-                    Ok(ret as usize)
-                } else {
-                    Err(Error::last_os_error())
-                }
+                retry_interrupted(|| unsafe {
+                    writev(self.as_raw_fd(), &iovecs[0], iovecs.len() as c_int)
+                })
             }
         }
 
@@ -308,20 +314,14 @@ macro_rules! volatile_impl {
             fn read_at_volatile(&self, slice: VolatileSlice, offset: u64) -> Result<usize> {
                 // Safe because only bytes inside the slice are accessed and the kernel is expected
                 // to handle arbitrary memory for I/O.
-                let ret = unsafe {
+                retry_interrupted(|| unsafe {
                     pread64(
                         self.as_raw_fd(),
                         slice.ptr_guard_mut().as_ptr() as *mut c_void,
                         slice.len(),
                         offset as off64_t,
                     )
-                };
-
-                if ret >= 0 {
-                    Ok(ret as usize)
-                } else {
-                    Err(Error::last_os_error())
-                }
+                })
             }
 
             fn read_vectored_at_volatile(
@@ -343,38 +343,27 @@ macro_rules! volatile_impl {
 
                 // Safe because only bytes inside the buffers are accessed and the kernel is
                 // expected to handle arbitrary memory for I/O.
-                let ret = unsafe {
+                retry_interrupted(|| unsafe {
                     preadv64(
                         self.as_raw_fd(),
                         &iovecs[0],
                         iovecs.len() as c_int,
                         offset as off64_t,
                     )
-                };
-                if ret >= 0 {
-                    Ok(ret as usize)
-                } else {
-                    Err(Error::last_os_error())
-                }
+                })
             }
 
             fn write_at_volatile(&self, slice: VolatileSlice, offset: u64) -> Result<usize> {
                 // Safe because only bytes inside the slice are accessed and the kernel is expected
                 // to handle arbitrary memory for I/O.
-                let ret = unsafe {
+                retry_interrupted(|| unsafe {
                     pwrite64(
                         self.as_raw_fd(),
                         slice.ptr_guard().as_ptr() as *const c_void,
                         slice.len(),
                         offset as off64_t,
                     )
-                };
-
-                if ret >= 0 {
-                    Ok(ret as usize)
-                } else {
-                    Err(Error::last_os_error())
-                }
+                })
             }
 
             fn write_vectored_at_volatile(
@@ -396,19 +385,14 @@ macro_rules! volatile_impl {
 
                 // Safe because only bytes inside the buffers are accessed and the kernel is
                 // expected to handle arbitrary memory for I/O.
-                let ret = unsafe {
+                retry_interrupted(|| unsafe {
                     pwritev64(
                         self.as_raw_fd(),
                         &iovecs[0],
                         iovecs.len() as c_int,
                         offset as off64_t,
                     )
-                };
-                if ret >= 0 {
-                    Ok(ret as usize)
-                } else {
-                    Err(Error::last_os_error())
-                }
+                })
             }
         }
     };
@@ -467,5 +451,50 @@ impl FileReadWriteAtVolatile for DiskProperties {
         }
         image.write(&bounce, offset)?;
         Ok(bounce.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::io::FromRawFd;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    extern "C" fn ignore(_: c_int) {}
+
+    #[test]
+    fn a_read_resumes_after_a_signal_interrupts_it() {
+        // Without SA_RESTART, a signal fails the blocked read(2) with EINTR.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = ignore as usize;
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()),
+                0
+            );
+        }
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (mut reader, mut writer) =
+            unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
+        let (started, reading) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let mut byte = [0u8; 1];
+            started.send(unsafe { libc::pthread_self() }).unwrap();
+            let read = reader.read_volatile(VolatileSlice::from(&mut byte[..]));
+            (read.unwrap(), byte[0])
+        });
+        let reader_thread = reading.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            unsafe { libc::pthread_kill(reader_thread, libc::SIGUSR1) },
+            0
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        writer.write_all(b"x").unwrap();
+
+        assert_eq!(thread.join().unwrap(), (1, b'x'));
     }
 }

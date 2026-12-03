@@ -28,6 +28,7 @@ use super::super::filesystem::{
 };
 use super::super::fuse;
 use super::super::multikey::MultikeyBTreeMap;
+use crate::virtio::file_traits::retry_interrupted;
 
 const EMPTY_CSTR: &[u8] = b"\0";
 const PROC_CSTR: &[u8] = b"/proc/self/fd\0";
@@ -3158,18 +3159,17 @@ impl FileSystem for PassthroughFs {
         // Since this method is called whenever an fd is closed in the client, we can emulate that
         // behavior by doing the same thing (dup-ing the fd and then immediately closing it). Safe
         // because this doesn't modify any memory and we check the return values.
-        unsafe {
-            let newfd = libc::dup(data.file.write().unwrap().as_raw_fd());
+        // A close that a signal interrupts has still released the duplicate,
+        // so another duplicate repeats the flush.
+        let fd = data.file.write().unwrap().as_raw_fd();
+        retry_interrupted(|| unsafe {
+            let newfd = libc::dup(fd);
             if newfd < 0 {
-                return Err(io::Error::last_os_error());
+                return -1;
             }
-
-            if libc::close(newfd) < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        }
+            libc::close(newfd) as isize
+        })
+        .map(|_| ())
     }
 
     fn fsync(&self, _ctx: Context, inode: Inode, datasync: bool, handle: Handle) -> io::Result<()> {
@@ -3185,19 +3185,14 @@ impl FileSystem for PassthroughFs {
         let fd = data.file.write().unwrap().as_raw_fd();
 
         // Safe because this doesn't modify any memory and we check the return value.
-        let res = unsafe {
+        retry_interrupted(|| unsafe {
             if datasync {
-                libc::fdatasync(fd)
+                libc::fdatasync(fd) as isize
             } else {
-                libc::fsync(fd)
+                libc::fsync(fd) as isize
             }
-        };
-
-        if res == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        })
+        .map(|_| ())
     }
 
     fn fsyncdir(
