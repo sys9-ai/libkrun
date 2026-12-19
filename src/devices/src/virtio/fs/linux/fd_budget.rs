@@ -165,15 +165,6 @@ pub(super) struct GuestFile {
     _permit: FdPermit,
 }
 
-impl GuestFile {
-    // The replacement is opened from the transient reserve while this file
-    // still pins its inode. Closing it transfers its retained slot to the new FD.
-    pub(super) fn replace_file(mut self, file: File) -> Self {
-        self.file = file;
-        self
-    }
-}
-
 impl Deref for GuestFile {
     type Target = File;
     fn deref(&self) -> &File {

@@ -341,7 +341,7 @@ impl FsWorker {
         })
     }
 
-    pub fn run(self) -> thread::JoinHandle<Self> {
+    pub fn run(self) -> thread::JoinHandle<()> {
         thread::Builder::new()
             .name("fs worker".into())
             .spawn(|| self.work())
@@ -351,9 +351,9 @@ impl FsWorker {
     /// Serves requests on this thread and, as needed, up to
     /// `max_threads - 1` others.
     /// Returns once stopped and every popped request is answered, so the
-    /// queues can then be captured or reset: requests still in the ring stay
-    /// there, and none is half-served.
-    fn work(self) -> Self {
+    /// queues can then be reset: requests still in the ring stay there, and
+    /// none is half-served.
+    fn work(self) {
         let epoll = Epoll::new().unwrap();
         for fd in [
             self.queue_evts[HPQ_INDEX].as_raw_fd(),
@@ -371,10 +371,8 @@ impl FsWorker {
             }
         }
         let pool = Pool::new(epoll);
-        // This thread is the share's first and never exits while it runs: it
-        // returns the worker once stopped.
+        // This thread is the share's first and never exits while it runs.
         thread::scope(|scope| self.serve_requests(scope, &pool, false));
-        self
     }
 
     /// Serves requests until the worker stops or, if `exits_when_idle`, until
@@ -615,66 +613,6 @@ impl FsWorker {
     }
 }
 
-#[cfg(target_os = "linux")]
-impl FsWorker {
-    pub fn capture_state(
-        &self,
-        directory: &std::path::Path,
-    ) -> io::Result<crate::virtio::DeviceSnapshot> {
-        use std::sync::atomic::Ordering;
-        let (state, options) = match &self.server {
-            FsServer::ReadWrite(server) => (
-                server.fs.capture_state(directory)?,
-                server.options.load(Ordering::Relaxed),
-            ),
-            FsServer::ReadOnly(server) => (
-                server.fs.inner.capture_state(directory)?,
-                server.options.load(Ordering::Relaxed),
-            ),
-        };
-        let payload = bincode::serde::encode_to_vec(
-            (state, options, matches!(self.server, FsServer::ReadOnly(_))),
-            bincode::config::standard(),
-        )
-        .map_err(io::Error::other)?;
-        Ok(crate::virtio::DeviceSnapshot {
-            queues: self
-                .queues
-                .iter()
-                .map(|queue| queue.lock().unwrap().capture_state())
-                .collect(),
-            payload,
-        })
-    }
-
-    pub fn restore_state(&mut self, payload: &[u8], directory: &std::path::Path) -> io::Result<()> {
-        use super::passthrough::checkpoint::FilesystemState;
-        use std::sync::atomic::Ordering;
-        let ((state, options, read_only), consumed): ((FilesystemState, u64, bool), usize) =
-            bincode::serde::decode_from_slice(
-                payload,
-                bincode::config::standard().with_limit::<67108864>(),
-            )
-            .map_err(io::Error::other)?;
-        if consumed != payload.len() || read_only != matches!(self.server, FsServer::ReadOnly(_)) {
-            return Err(io::Error::other(
-                "filesystem checkpoint access mode or payload differs",
-            ));
-        }
-        match &self.server {
-            FsServer::ReadWrite(server) => {
-                server.fs.restore_state(state, directory)?;
-                server.options.store(options, Ordering::Relaxed);
-            }
-            FsServer::ReadOnly(server) => {
-                server.fs.inner.restore_state(state, directory)?;
-                server.options.store(options, Ordering::Relaxed);
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::mem::size_of;
@@ -791,7 +729,7 @@ mod tests {
     fn start<'a>(
         dir: &std::path::Path,
         mem: &'a GuestMemoryMmap,
-    ) -> (thread::JoinHandle<FsWorker>, EventFd, Guest<'a>) {
+    ) -> (thread::JoinHandle<()>, EventFd, Guest<'a>) {
         let hiprio = VirtQueue::new(GuestAddress(0), mem, RING_SIZE);
         let requests = VirtQueue::new(GuestAddress(0x8000), mem, RING_SIZE);
         let queue_evts = vec![
@@ -861,8 +799,8 @@ mod tests {
         guest.send(Opcode::Getattr, ROOT_ID, GetattrIn::default().as_slice());
         assert!(guest.answered(3), "getattr waited for the blocked open");
 
-        // Stopping waits for the request in flight: a checkpoint taken after
-        // stop must see every popped request answered.
+        // Stopping waits for the request in flight: a reset after stop must
+        // see every popped request answered.
         stop.write(1).unwrap();
         thread::sleep(Duration::from_millis(100));
         assert!(!worker.is_finished(), "stopped with the open unanswered");
