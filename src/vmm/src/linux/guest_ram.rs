@@ -34,6 +34,11 @@ const FLAGS: i32 = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
 pub fn map_region(guest_addr: GuestAddress, size: usize) -> io::Result<GuestRegionMmap> {
     let host_addr = mmap_congruent(guest_addr, size, pmd_size())?;
     advise_huge_pages(host_addr, size);
+    // Research only (KSM scan-rate curve): let KSM merge guest RAM.
+    // SAFETY: madvise only changes how the kernel backs this mapping.
+    if unsafe { libc::madvise(host_addr.cast(), size, libc::MADV_MERGEABLE) } != 0 {
+        warn!("madvise(MADV_MERGEABLE) failed: {}", io::Error::last_os_error());
+    }
     // SAFETY: `host_addr` and `size` describe a mapping this function just created and nothing
     // else owns.
     let region = unsafe {
