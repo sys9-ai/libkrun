@@ -1423,6 +1423,25 @@ pub struct PayloadConfig {
     kernel_cmdline: Option<String>,
 }
 
+/// Let KSM merge identical guest pages across VMs. Only advice: a host whose
+/// KSM is not running (/sys/kernel/mm/ksm/run = 0) ignores it, so the host
+/// decides. Merging splits any transparent huge page it touches.
+#[cfg(target_os = "linux")]
+fn advise_guest_memory(guest_mem: &GuestMemoryMmap) {
+    use vm_memory::GuestMemoryRegion;
+    for region in guest_mem.iter() {
+        let (addr, len) = (region.as_ptr() as *mut libc::c_void, region.len() as usize);
+        // SAFETY: the range is a mapping this process owns for the VM's
+        // lifetime; madvise only changes how the kernel backs it.
+        if unsafe { libc::madvise(addr, len, libc::MADV_MERGEABLE) } != 0 {
+            warn!(
+                "madvise(MADV_MERGEABLE) on guest memory at {addr:?}+{len:#x} failed: {}",
+                io::Error::last_os_error()
+            );
+        }
+    }
+}
+
 pub fn create_guest_memory(
     mem_size: usize,
     vm_resources: &VmResources,
@@ -1503,6 +1522,8 @@ pub fn create_guest_memory(
 
     let guest_mem = GuestMemoryMmap::from_ranges(&arch_mem_regions)
         .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))?;
+    #[cfg(target_os = "linux")]
+    advise_guest_memory(&guest_mem);
 
     let (guest_mem, entry_addr, initrd_config, cmdline) =
         load_payload(vm_resources, guest_mem, &arch_mem_info, payload)?;
