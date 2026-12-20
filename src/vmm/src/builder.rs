@@ -95,7 +95,6 @@ use vm_memory::Address;
 use vm_memory::Bytes;
 #[cfg(not(feature = "aws-nitro"))]
 use vm_memory::GuestMemory;
-#[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
 use vm_memory::GuestRegionMmap;
 use vm_memory::{GuestAddress, GuestMemoryMmap};
 
@@ -1423,6 +1422,44 @@ pub struct PayloadConfig {
     kernel_cmdline: Option<String>,
 }
 
+/// Maps guest RAM, then the shared memory windows that devices later map files over. Both lists
+/// are sorted by guest address, and the windows lie above RAM.
+fn map_guest_memory(
+    ram: &[(GuestAddress, usize)],
+    shm_windows: &[(GuestAddress, usize)],
+) -> std::result::Result<GuestMemoryMmap, StartMicrovmError> {
+    let mut regions = Vec::with_capacity(ram.len() + shm_windows.len());
+    for &(guest_addr, size) in ram {
+        regions.push(map_ram_region(guest_addr, size)?);
+    }
+    for &(guest_addr, size) in shm_windows {
+        regions.push(
+            GuestRegionMmap::from_range(guest_addr, size, None)
+                .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))?,
+        );
+    }
+    GuestMemoryMmap::from_regions(regions)
+        .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))
+}
+
+#[cfg(target_os = "linux")]
+fn map_ram_region(
+    guest_addr: GuestAddress,
+    size: usize,
+) -> std::result::Result<GuestRegionMmap, StartMicrovmError> {
+    crate::linux::guest_ram::map_region(guest_addr, size)
+        .map_err(|e| StartMicrovmError::GuestMemoryMmap(e.to_string()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn map_ram_region(
+    guest_addr: GuestAddress,
+    size: usize,
+) -> std::result::Result<GuestRegionMmap, StartMicrovmError> {
+    GuestRegionMmap::from_range(guest_addr, size, None)
+        .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))
+}
+
 pub fn create_guest_memory(
     mem_size: usize,
     vm_resources: &VmResources,
@@ -1442,7 +1479,7 @@ pub fn create_guest_memory(
     };
 
     #[cfg(target_arch = "x86_64")]
-    let (arch_mem_info, mut arch_mem_regions) = match payload {
+    let (arch_mem_info, arch_mem_regions) = match payload {
         #[cfg(not(feature = "tee"))]
         Payload::KernelMmap => {
             let (kernel_guest_addr, kernel_size) =
@@ -1475,7 +1512,7 @@ pub fn create_guest_memory(
         Payload::Firmware => arch::arch_memory_regions(mem_size, None, 0, 0, firmware_size),
     };
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-    let (arch_mem_info, mut arch_mem_regions) = match payload {
+    let (arch_mem_info, arch_mem_regions) = match payload {
         Payload::ExternalKernel(external_kernel) => {
             arch::arch_memory_regions(mem_size, external_kernel.initramfs_size, None)
         }
@@ -1499,10 +1536,7 @@ pub fn create_guest_memory(
             .map_err(StartMicrovmError::ShmCreate)?;
     }
 
-    arch_mem_regions.extend(shm_manager.regions());
-
-    let guest_mem = GuestMemoryMmap::from_ranges(&arch_mem_regions)
-        .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))?;
+    let guest_mem = map_guest_memory(&arch_mem_regions, &shm_manager.regions())?;
 
     let (guest_mem, entry_addr, initrd_config, cmdline) =
         load_payload(vm_resources, guest_mem, &arch_mem_info, payload)?;
