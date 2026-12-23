@@ -259,6 +259,12 @@ impl Console {
             let rx_idx = port_id_to_queue_idx(QueueDirection::Rx, port_id);
             let tx_idx = port_id_to_queue_idx(QueueDirection::Tx, port_id);
 
+            // A port keeps running when the guest closes it, so opening it again
+            // finds its queues with the port already.
+            if self.queues[rx_idx].is_none() {
+                continue;
+            }
+
             // Take ownership of port queues - they are moved to the port.
             let rx_queue = self.queues[rx_idx]
                 .take()

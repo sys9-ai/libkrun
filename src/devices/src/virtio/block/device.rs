@@ -363,6 +363,15 @@ struct VirtioBlkConfig {
 // Safe because it only has data and has no implicit padding.
 unsafe impl ByteValued for VirtioBlkConfig {}
 
+#[derive(Clone)]
+struct OpenedImage {
+    path: String,
+    format: ImageType,
+    read_only: bool,
+    direct_io: bool,
+    sync_mode: SyncMode,
+}
+
 /// Virtio device for exposing block level read/write operations on a host file.
 pub struct Block {
     // Host file and properties.
@@ -372,6 +381,8 @@ pub struct Block {
     cache_type: CacheType,
     disk_image: Arc<RwLock<Image>>,
     disk_image_id: Vec<u8>,
+    /// How [`Block::new`] opened the image, for [`Block::reopen`].
+    opened: Option<OpenedImage>,
     /// No disk is bound yet (see [`Block::new_slot`]).
     is_empty_slot: bool,
     worker_thread: Option<JoinHandle<BlockWorker>>,
@@ -406,6 +417,13 @@ impl Block {
         direct_io: bool,
         sync_mode: SyncMode,
     ) -> io::Result<Block> {
+        let opened = OpenedImage {
+            path: disk_image_path.clone(),
+            format: disk_image_format.clone(),
+            read_only: is_disk_read_only,
+            direct_io,
+            sync_mode: sync_mode.clone(),
+        };
         let mut open = OpenOptions::new();
         open.read(true).write(!is_disk_read_only);
         #[cfg(target_os = "linux")]
@@ -448,14 +466,40 @@ impl Block {
             raw_block,
             discard_alignment,
         };
-        Self::serving(
+        let mut block = Self::serving(
             id,
             partuuid,
             cache_type,
             backing,
             is_disk_read_only,
             sync_mode,
-        )
+        )?;
+        block.opened = Some(opened);
+        Ok(block)
+    }
+
+    /// Open the image file again: its content was replaced since the VM was
+    /// built, and formats such as qcow2 keep metadata in memory. The guest
+    /// must not have activated the device.
+    pub fn reopen(&mut self) -> io::Result<()> {
+        if self.is_activated() {
+            return Err(io::Error::other("cannot reopen an active block device"));
+        }
+        let opened = self
+            .opened
+            .clone()
+            .ok_or_else(|| io::Error::other("block device has no image file"))?;
+        *self = Self::new(
+            self.id.clone(),
+            self.partuuid.clone(),
+            self.cache_type,
+            opened.path,
+            opened.format,
+            opened.read_only,
+            opened.direct_io,
+            opened.sync_mode,
+        )?;
+        Ok(())
     }
 
     /// Create an empty slot that a writable raw Linux block device is bound
@@ -550,6 +594,7 @@ impl Block {
             cache_type,
             disk_image,
             disk_image_id: backing.image_id,
+            opened: None,
             is_empty_slot: false,
             avail_features,
             acked_features: 0u64,

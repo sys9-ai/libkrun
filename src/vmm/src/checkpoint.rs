@@ -261,11 +261,7 @@ impl Vmm {
                 )
             })
             .collect();
-        format!(
-            r#"{{"pid":{},"regions":[{}]}}"#,
-            std::process::id(),
-            regions.join(",")
-        )
+        format!(r#"{{"regions":[{}]}}"#, regions.join(","))
     }
 
     fn capture_machine_state(&mut self, scratch: &Path) -> io::Result<Vec<u8>> {
@@ -647,16 +643,83 @@ impl Subscriber for CheckpointEndpoint {
     }
 }
 
+/// Receives one descriptor sent with a single byte.
+#[cfg(feature = "blk")]
+fn receive_descriptor(stream: &UnixStream) -> io::Result<std::fs::File> {
+    use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags};
+    let mut byte = [0u8];
+    let mut space = nix::cmsg_space!([std::os::fd::RawFd; 1]);
+    let mut iov = [io::IoSliceMut::new(&mut byte)];
+    let message = recvmsg::<()>(
+        stream.as_raw_fd(),
+        &mut iov,
+        Some(&mut space),
+        MsgFlags::MSG_CMSG_CLOEXEC,
+    )?;
+    for control in message.cmsgs()? {
+        if let ControlMessageOwned::ScmRights(fds) = control {
+            if let [fd] = fds[..] {
+                // SAFETY: the received descriptor is new and owned by nothing else.
+                return Ok(unsafe { std::fs::File::from_raw_fd(fd) });
+            }
+        }
+    }
+    Err(io::Error::other("expected exactly one descriptor"))
+}
+
+#[cfg(feature = "blk")]
+fn change_block(
+    vmm: &Vmm,
+    id: &str,
+    change: impl FnOnce(&mut devices::virtio::Block) -> io::Result<()>,
+) -> io::Result<()> {
+    let bus = vmm
+        .get_bus_device(DeviceType::Virtio(devices::virtio::TYPE_BLOCK), id)
+        .ok_or_else(|| io::Error::other(format!("no block device {id}")))?;
+    let mut bus = bus.lock().unwrap();
+    let transport = bus
+        .as_mut_any()
+        .downcast_mut::<MmioTransport>()
+        .ok_or_else(|| io::Error::other("unsupported block transport"))?;
+    let mut device = transport.locked_device();
+    change(
+        device
+            .as_mut_any()
+            .downcast_mut()
+            .ok_or_else(|| io::Error::other(format!("{id} is not a block device")))?,
+    )
+}
+
 /// The target side of a move: a VM that was built paused with empty RAM.
-/// It connects to `socket`, sends its `layout` line, then obeys:
+/// It accepts one mover on `socket`, sends its `layout` line, then obeys:
 ///
 /// - `faults`: send a userfaultfd that reports faults on absent RAM.
+/// - `bind <block id>`: after `OK`, receive a block device's descriptor for an
+///   empty slot. The disk reaches this host only once the source is paused.
+/// - `reopen <block id>`: the image file has its final content now.
 /// - `state <length>`: restore that many following bytes.
 /// - `run`: resume the vCPUs; returns.
 ///
 /// RAM may arrive before `state` or after `run`; that is the caller's scheme.
 pub fn receive(socket: &Path, vmm: &Arc<Mutex<Vmm>>) -> io::Result<()> {
-    let mut stream = BufReader::new(UnixStream::connect(socket)?);
+    let listener = crate::private_socket::bind_listener(socket)?;
+    listener.set_nonblocking(false)?;
+    let (stream, _) = listener.accept()?;
+    let mut reply = stream.try_clone()?;
+    receive_commands(BufReader::new(stream), socket, vmm).inspect_err(|error| {
+        let _ = writeln!(
+            reply,
+            "ERROR {}",
+            error.to_string().replace(['\n', '\r'], " ")
+        );
+    })
+}
+
+fn receive_commands(
+    mut stream: BufReader<UnixStream>,
+    socket: &Path,
+    vmm: &Arc<Mutex<Vmm>>,
+) -> io::Result<()> {
     writeln!(stream.get_mut(), "{}", vmm.lock().unwrap().layout())?;
     let mut restored = false;
     while let Some(command) = read_command(&mut stream)? {
@@ -666,6 +729,20 @@ pub fn receive(socket: &Path, vmm: &Arc<Mutex<Vmm>>) -> io::Result<()> {
                 let fd = uffd::register(&vmm, uffd::MISSING)?;
                 send_descriptor(stream.get_ref(), &fd)?;
             }
+            #[cfg(feature = "blk")]
+            ("bind", id) if !restored => {
+                stream.get_mut().write_all(b"OK\n")?;
+                let disk = receive_descriptor(stream.get_ref())?;
+                // The restored driver knows the capacity already, so no
+                // configuration change is announced.
+                change_block(&vmm, id, |block| block.bind(disk).map(|_| ()))?;
+                stream.get_mut().write_all(b"OK\n")?;
+            }
+            #[cfg(feature = "blk")]
+            ("reopen", id) if !restored => {
+                change_block(&vmm, id, |block| block.reopen())?;
+                stream.get_mut().write_all(b"OK\n")?;
+            }
             ("state", length) if !restored => {
                 let length: usize = length.parse().map_err(io::Error::other)?;
                 if length > MAX_STATE_BYTES {
@@ -673,11 +750,7 @@ pub fn receive(socket: &Path, vmm: &Arc<Mutex<Vmm>>) -> io::Result<()> {
                 }
                 let mut state = vec![0; length];
                 stream.read_exact(&mut state)?;
-                let result = vmm.restore_machine_state(&state, &socket.with_extension("scratch"));
-                if let Err(error) = &result {
-                    let _ = writeln!(stream.get_mut(), "ERROR {error}");
-                }
-                result?;
+                vmm.restore_machine_state(&state, &socket.with_extension("scratch"))?;
                 restored = true;
                 stream.get_mut().write_all(b"OK\n")?;
             }
