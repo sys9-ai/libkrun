@@ -684,27 +684,57 @@ fn receive_descriptor(stream: &UnixStream) -> io::Result<std::fs::File> {
     Err(io::Error::other("expected exactly one descriptor"))
 }
 
+/// Runs `change` on one virtio device.
+fn with_device<D: 'static, R>(
+    vmm: &Vmm,
+    kind: u32,
+    id: &str,
+    change: impl FnOnce(&mut D) -> io::Result<R>,
+) -> io::Result<R> {
+    let bus = vmm
+        .get_bus_device(DeviceType::Virtio(kind), id)
+        .ok_or_else(|| io::Error::other(format!("no virtio device {id}")))?;
+    let mut bus = bus.lock().unwrap();
+    let transport = bus
+        .as_mut_any()
+        .downcast_mut::<MmioTransport>()
+        .ok_or_else(|| io::Error::other("unsupported virtio transport"))?;
+    let mut device = transport.locked_device();
+    change(
+        device
+            .as_mut_any()
+            .downcast_mut()
+            .ok_or_else(|| io::Error::other(format!("{id} is another kind of device")))?,
+    )
+}
+
 #[cfg(feature = "blk")]
 fn change_block(
     vmm: &Vmm,
     id: &str,
     change: impl FnOnce(&mut devices::virtio::Block) -> io::Result<()>,
 ) -> io::Result<()> {
-    let bus = vmm
-        .get_bus_device(DeviceType::Virtio(devices::virtio::TYPE_BLOCK), id)
-        .ok_or_else(|| io::Error::other(format!("no block device {id}")))?;
-    let mut bus = bus.lock().unwrap();
-    let transport = bus
-        .as_mut_any()
-        .downcast_mut::<MmioTransport>()
-        .ok_or_else(|| io::Error::other("unsupported block transport"))?;
-    let mut device = transport.locked_device();
-    change(
-        device
-            .as_mut_any()
-            .downcast_mut()
-            .ok_or_else(|| io::Error::other(format!("{id} is not a block device")))?,
-    )
+    with_device(vmm, devices::virtio::TYPE_BLOCK, id, change)
+}
+
+/// Waits until host connections reach the guest again, so that whoever is told
+/// that this VM runs can connect at once.
+fn wait_for_vsock_reset(vmm: &Vmm) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !with_device(
+        vmm,
+        devices::virtio::TYPE_VSOCK,
+        "vsock",
+        |vsock: &mut devices::virtio::Vsock| Ok(vsock.guest_handled_reset()),
+    )? {
+        if Instant::now() > deadline {
+            // It runs, and no other host may run it: keep it.
+            eprintln!("the guest has not handled its vsock reset for 10 s");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
 }
 
 /// The target side of a move: a VM that was built paused with empty RAM.
@@ -777,7 +807,7 @@ fn receive_commands(
                 vmm.resume_vcpus()
                     .map_err(|e| io::Error::other(e.to_string()))?;
                 stream.get_mut().write_all(b"OK\n")?;
-                return Ok(());
+                return wait_for_vsock_reset(&vmm);
             }
             _ => return Err(io::Error::other(format!("unexpected command {command:?}"))),
         }

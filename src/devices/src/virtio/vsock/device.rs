@@ -39,6 +39,9 @@ pub struct Vsock {
     cid: u64,
     queue_event: Option<VirtQueue>,
     restoring: bool,
+    /// After a restore: how many event buffers the guest had left once the
+    /// transport reset took one.
+    events_at_reset: u16,
     pub(crate) muxer: VsockMuxer,
     pub(crate) queue_rx: Option<Arc<Mutex<VirtQueue>>>,
     pub(crate) queue_tx: Option<Arc<Mutex<VirtQueue>>>,
@@ -62,6 +65,7 @@ impl Vsock {
             cid,
             queue_event: None,
             restoring: false,
+            events_at_reset: 0,
             muxer: VsockMuxer::new(cid, host_port_map, unix_ipc_port_map, tsi_flags),
             queue_rx: None,
             queue_tx: None,
@@ -181,6 +185,20 @@ impl Vsock {
         }
 
         have_used
+    }
+}
+
+impl Vsock {
+    /// Whether the guest has handled the transport reset of its restore. It
+    /// returns the event's buffer afterwards. A connection it accepts earlier
+    /// is dropped without a word to this side.
+    pub fn guest_handled_reset(&self) -> bool {
+        match (&self.device_state, &self.queue_event) {
+            (DeviceState::Activated(mem, _), Some(events)) => {
+                events.len(mem) != self.events_at_reset
+            }
+            _ => false,
+        }
     }
 }
 
@@ -333,6 +351,7 @@ impl VirtioDevice for Vsock {
             event_queue
                 .add_used(&mem, index, 4)
                 .map_err(|_| ActivateError::BadActivate)?;
+            self.events_at_reset = event_queue.len(&mem);
             interrupt.signal_used_queue();
             self.restoring = false;
         }
