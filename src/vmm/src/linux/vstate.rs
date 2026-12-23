@@ -27,6 +27,7 @@ use std::sync::Barrier;
 use std::thread;
 #[cfg(target_arch = "x86_64")]
 use std::time::Duration;
+use std::time::Instant;
 
 use super::super::{FC_EXIT_CODE_GENERIC_ERROR, FC_EXIT_CODE_OK};
 
@@ -1712,8 +1713,16 @@ impl Vcpu {
         // By default don't change state.
         let mut state = StateMachine::next(Self::running);
 
+        // A rest leaves the state as it is, but its kick may have covered the
+        // next event too, so look for that one before entering the guest again.
+        let mut event = self.event_receiver.try_recv();
+        while let Ok(VcpuEvent::Rest { until }) = event {
+            thread::sleep(until.saturating_duration_since(Instant::now()));
+            event = self.event_receiver.try_recv();
+        }
+
         // Break this emulation loop on any transition request/external event.
-        match self.event_receiver.try_recv() {
+        match event {
             // Running ---- Pause ----> Paused
             Ok(VcpuEvent::Pause) => {
                 // Nothing special to do.
@@ -1751,6 +1760,7 @@ impl Vcpu {
                 // Move to 'exited' state.
                 state = self.exit(FC_EXIT_CODE_GENERIC_ERROR);
             }
+            Ok(VcpuEvent::Rest { .. }) => unreachable!("rests are taken above"),
             // All other events or lack thereof have no effect on current 'running' state.
             Err(TryRecvError::Empty) => (),
         }
@@ -1774,6 +1784,8 @@ impl Vcpu {
                 let _ = self.response_sender.send(VcpuResponse::Paused);
                 StateMachine::next(Self::paused)
             }
+            // A paused vCPU rests already.
+            Ok(VcpuEvent::Rest { .. }) => StateMachine::next(Self::paused),
             #[cfg(target_arch = "x86_64")]
             Ok(VcpuEvent::CaptureState { request_id }) => {
                 let result = self.capture_execution_state().map_err(|e| e.to_string());
@@ -1986,6 +1998,9 @@ pub enum VcpuEvent {
     Pause,
     /// Event that should resume the Vcpu.
     Resume,
+    /// Keeps a running vCPU out of the guest until then. It has no response,
+    /// and one that arrives late does nothing.
+    Rest { until: Instant },
     #[cfg(target_arch = "x86_64")]
     CaptureState { request_id: u64 },
     #[cfg(target_arch = "x86_64")]
@@ -2349,6 +2364,43 @@ mod tests {
         handle.join().expect("failed to join thread");
         // Verify that the Vcpu saw its kvm immediate-exit as set.
         assert!(success.load(Ordering::Acquire));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_rest_delays_a_running_vcpu_and_the_pause_behind_it() {
+        Vcpu::register_kick_signal_handler();
+        let (_vm, vcpu, mem) = setup_vcpu(0x10000);
+        // An endless loop in real mode: `jmp $`.
+        vm_memory::Bytes::write_slice(&mem, &[0xeb, 0xfe], GuestAddress(0x1000)).unwrap();
+        let mut sregs = vcpu.fd.get_sregs().unwrap();
+        sregs.cs.base = 0;
+        sregs.cs.selector = 0;
+        vcpu.fd.set_sregs(&sregs).unwrap();
+        let mut regs = vcpu.fd.get_regs().unwrap();
+        regs.rip = 0x1000;
+        regs.rflags = 2;
+        vcpu.fd.set_regs(&regs).unwrap();
+        let handle = vcpu.start_threaded().unwrap();
+        let answer = || {
+            handle
+                .response_receiver()
+                .recv_timeout(Duration::from_secs(1))
+        };
+        handle.send_event(VcpuEvent::Resume).unwrap();
+        assert_eq!(answer(), Ok(VcpuResponse::Resumed));
+
+        let until = Instant::now() + Duration::from_millis(100);
+        handle.send_event(VcpuEvent::Rest { until }).unwrap();
+        handle.send_event(VcpuEvent::Pause).unwrap();
+        assert_eq!(answer(), Ok(VcpuResponse::Paused));
+        assert!(Instant::now() >= until);
+
+        // A paused vCPU ignores a rest.
+        let until = Instant::now() + Duration::from_secs(60);
+        handle.send_event(VcpuEvent::Rest { until }).unwrap();
+        handle.send_event(VcpuEvent::Resume).unwrap();
+        assert_eq!(answer(), Ok(VcpuResponse::Resumed));
     }
 
     #[test]

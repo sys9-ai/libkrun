@@ -550,10 +550,61 @@ fn read_command(stream: &mut BufReader<UnixStream>) -> io::Result<Option<String>
         .map_err(io::Error::other)
 }
 
+/// Slows the guest down, so that a RAM copy can overtake its writes: of every
+/// `PERIOD`, all vCPUs spend all but one part in `parts` outside the guest.
+///
+/// It lasts as long as the mover's connection and this value, so neither a
+/// mover that died nor a VM that resumes after a freeze leaves a slow guest.
+struct Throttle {
+    connection: UnixStream,
+}
+
+impl Throttle {
+    const PERIOD: Duration = Duration::from_millis(10);
+
+    fn start(connection: UnixStream, parts: u32, vmm: Arc<Mutex<Vmm>>) -> io::Result<Self> {
+        if !(2..=100).contains(&parts) {
+            return Err(io::Error::other("a throttle is 2 to 100 parts"));
+        }
+        connection.set_nonblocking(true)?;
+        let mut watched = connection.try_clone()?;
+        std::thread::Builder::new()
+            .name("move throttle".into())
+            .spawn(move || loop {
+                {
+                    // `drop` runs under this lock too, so no rest follows it.
+                    let vmm = vmm.lock().unwrap();
+                    match watched.read(&mut [0]) {
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                        _ => return,
+                    }
+                    let until = Instant::now() + Self::PERIOD - Self::PERIOD / parts;
+                    for vcpu in &vmm.vcpus_handles {
+                        if let Err(error) = vcpu.send_event(VcpuEvent::Rest { until }) {
+                            error!("cannot throttle a vCPU: {error}");
+                            return;
+                        }
+                    }
+                }
+                std::thread::sleep(Self::PERIOD);
+            })?;
+        Ok(Self { connection })
+    }
+}
+
+impl Drop for Throttle {
+    fn drop(&mut self) {
+        // It fails only when the mover has closed the connection already.
+        let _ = self.connection.shutdown(std::net::Shutdown::Both);
+    }
+}
+
 /// The source side of a move. Commands are lines on a private Unix socket:
 ///
 /// - `layout`: where guest RAM is mapped, as JSON.
 /// - `track`: after `OK`, receive /dev/userfaultfd, then send a userfaultfd that makes PAGEMAP_SCAN report written pages.
+/// - `throttle <parts>`: let the guest run only one part in that many of the
+///   time, until this connection closes, the next `throttle` or `freeze`.
 /// - `freeze`: pause vCPUs and devices. From here on the event-manager thread
 ///   stays in this module, so no guest device callback can run.
 /// - `state`: everything except RAM, as `OK <length>` and that many bytes.
@@ -566,6 +617,7 @@ pub struct CheckpointEndpoint {
     listener: UnixListener,
     vmm: Arc<Mutex<Vmm>>,
     scratch: std::path::PathBuf,
+    throttle: Option<Throttle>,
 }
 
 impl CheckpointEndpoint {
@@ -574,40 +626,49 @@ impl CheckpointEndpoint {
             listener: crate::private_socket::bind_listener(path)?,
             vmm,
             scratch: path.with_extension("scratch"),
+            throttle: None,
         })
     }
 
     /// Serves one connection. `frozen` carries over to the next one.
-    fn serve(&self, stream: UnixStream, frozen: &mut bool) -> io::Result<()> {
+    fn serve(&mut self, stream: UnixStream, frozen: &mut bool) -> io::Result<()> {
         stream.set_nonblocking(false)?;
         let mut stream = BufReader::new(stream);
         while let Some(command) = read_command(&mut stream)? {
             let mut vmm = self.vmm.lock().unwrap();
-            match (command.as_str(), *frozen) {
-                ("layout", _) => writeln!(stream.get_mut(), "{}", vmm.layout())?,
-                ("track", false) => {
+            let command = command.split_once(' ').unwrap_or((&command, ""));
+            match (command, *frozen) {
+                (("layout", ""), _) => writeln!(stream.get_mut(), "{}", vmm.layout())?,
+                (("track", ""), false) => {
                     stream.get_mut().write_all(b"OK\n")?;
                     let device = receive_descriptor(stream.get_ref())?;
                     let fd = uffd::register(&vmm, device, uffd::WRITE_PROTECT)?;
                     send_descriptor(stream.get_ref(), &fd)?;
                 }
-                ("freeze", false) => {
+                (("throttle", parts), false) => {
+                    let parts = parts.parse().map_err(io::Error::other)?;
+                    let connection = stream.get_ref().try_clone()?;
+                    self.throttle = Some(Throttle::start(connection, parts, self.vmm.clone())?);
+                    stream.get_mut().write_all(b"OK\n")?;
+                }
+                (("freeze", ""), false) => {
                     let _deadline = StepDeadline::start("freeze")?;
                     if let Err(error) = vmm.quiesce() {
                         // Some workers may have stopped: this VM cannot go on.
                         eprintln!("freeze failed; terminating the VMM: {error}");
                         std::process::exit(1);
                     }
+                    self.throttle = None;
                     *frozen = true;
                     stream.get_mut().write_all(b"OK\n")?;
                 }
-                ("state", true) => {
+                (("state", ""), true) => {
                     let _deadline = StepDeadline::start("state capture")?;
                     let state = vmm.capture_machine_state(&self.scratch)?;
                     writeln!(stream.get_mut(), "OK {}", state.len())?;
                     stream.get_mut().write_all(&state)?;
                 }
-                ("resume", true) => {
+                (("resume", ""), true) => {
                     vmm.resume_checkpoint()?;
                     *frozen = false;
                     stream.get_mut().write_all(b"OK\n")?;
