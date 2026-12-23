@@ -2451,8 +2451,6 @@ pub mod tests {
             mem_size_mib,
             &vm_resources,
             &Payload::Empty,
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            None,
         )
     }
 
