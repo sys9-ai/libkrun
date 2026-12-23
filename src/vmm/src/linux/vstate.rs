@@ -9,6 +9,8 @@
 use arch::ArchMemoryInfo;
 use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
 use libc::{c_int, c_void, siginfo_t};
+#[cfg(target_arch = "x86_64")]
+use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::fmt::{Display, Formatter};
 use std::io;
@@ -25,6 +27,7 @@ use std::sync::Barrier;
 use std::thread;
 #[cfg(target_arch = "x86_64")]
 use std::time::Duration;
+use std::time::Instant;
 
 use super::super::{FC_EXIT_CODE_GENERIC_ERROR, FC_EXIT_CODE_OK};
 
@@ -44,10 +47,10 @@ use crate::vmm_config::machine_config::CpuFeaturesTemplate;
 use cpuid::{c3, filter_cpuid, t2, VmSpec};
 #[cfg(target_arch = "x86_64")]
 use kvm_bindings::{
-    kvm_clock_data, kvm_debugregs, kvm_irqchip, kvm_lapic_state, kvm_mp_state, kvm_pit_state2,
-    kvm_regs, kvm_sregs, kvm_vcpu_events, kvm_xcrs, kvm_xsave, CpuId, MsrList, Msrs,
-    KVM_CLOCK_TSC_STABLE, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
-    KVM_MAX_CPUID_ENTRIES,
+    kvm_clock_data, kvm_cpuid_entry2, kvm_debugregs, kvm_irqchip, kvm_lapic_state, kvm_mp_state,
+    kvm_msr_entry, kvm_pit_state2, kvm_regs, kvm_sregs, kvm_vcpu_events, kvm_xcrs, kvm_xsave,
+    CpuId, MsrList, Msrs, KVM_CLOCK_TSC_STABLE, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER,
+    KVM_IRQCHIP_PIC_SLAVE, KVM_MAX_CPUID_ENTRIES, KVM_MAX_MSR_ENTRIES,
 };
 use kvm_bindings::{
     kvm_create_guest_memfd, kvm_userspace_memory_region, kvm_userspace_memory_region2,
@@ -77,6 +80,12 @@ pub(crate) const VCPU_RTSIG_OFFSET: i32 = 0;
 /// Errors associated with the wrappers over KVM ioctls.
 #[derive(Debug)]
 pub enum Error {
+    /// A persisted execution state is invalid or incompatible.
+    StateCodec(String),
+    #[cfg(target_arch = "x86_64")]
+    VcpuGetTscKhz(kvm_ioctls::Error),
+    #[cfg(target_arch = "x86_64")]
+    VcpuSetTscKhz(kvm_ioctls::Error),
     #[cfg(target_arch = "x86_64")]
     /// A call to cpuid instruction failed.
     CpuId(cpuid::Error),
@@ -266,6 +275,11 @@ impl Display for Error {
         use self::Error::*;
 
         match self {
+            StateCodec(e) => write!(f, "KVM state: {e}"),
+            #[cfg(target_arch = "x86_64")]
+            VcpuGetTscKhz(e) => write!(f, "Cannot get TSC frequency: {e}"),
+            #[cfg(target_arch = "x86_64")]
+            VcpuSetTscKhz(e) => write!(f, "Cannot set TSC frequency: {e}"),
             #[cfg(target_arch = "x86_64")]
             CpuId(e) => write!(f, "Cpuid error: {e:?}"),
             CreateGuestMemfd(e) => write!(f, "Unable to create KVM guest_memfd: {e:?}"),
@@ -878,7 +892,6 @@ impl Vm {
         self.fd
             .set_pit2(&state.pitstate)
             .map_err(Error::VmSetPit2)?;
-        self.fd.set_clock(&state.clock).map_err(Error::VmSetClock)?;
         self.fd
             .set_irqchip(&state.pic_master)
             .map_err(Error::VmSetIrqChip)?;
@@ -890,11 +903,19 @@ impl Vm {
             .map_err(Error::VmSetIrqChip)?;
         Ok(())
     }
+
+    /// Restore kvmclock after every vCPU TSC/MSR has been restored. Setting it
+    /// before MSR_IA32_TSC lets subsequent TSC writes undo the migration offset.
+    #[cfg(target_arch = "x86_64")]
+    pub fn restore_clock(&self, state: &VmState) -> Result<()> {
+        self.fd.set_clock(&state.clock).map_err(Error::VmSetClock)
+    }
 }
 
 #[allow(unused)]
 #[cfg(target_arch = "x86_64")]
 /// Structure holding VM kvm state.
+#[derive(Serialize, Deserialize)]
 pub struct VmState {
     pitstate: kvm_pit_state2,
     clock: kvm_clock_data,
@@ -1349,14 +1370,31 @@ impl Vcpu {
         let debug_regs = self.fd.get_debug_regs().map_err(Error::VcpuGetDebugRegs)?;
         let lapic = self.fd.get_lapic().map_err(Error::VcpuGetLapic)?;
         let nmsrs = self.fd.get_msrs(&mut msrs).map_err(Error::VcpuGetMsrs)?;
-        assert_eq!(nmsrs, num_msrs);
+        let host_realtime_ns = utils::time::get_time(utils::time::ClockType::Real);
+        if nmsrs != num_msrs {
+            return Err(Error::StateCodec(format!(
+                "KVM captured {nmsrs} of {num_msrs} MSRs"
+            )));
+        }
         let vcpu_events = self
             .fd
             .get_vcpu_events()
             .map_err(Error::VcpuGetVcpuEvents)?;
+        let tsc_khz = self.fd.get_tsc_khz().map_err(Error::VcpuGetTscKhz)?;
         Ok(VcpuState {
-            cpuid: self.cpuid.clone(),
-            msrs,
+            cpuid: self
+                .cpuid
+                .as_slice()
+                .iter()
+                .copied()
+                .map(KvmCpuidEntryState::from)
+                .collect(),
+            msrs: msrs
+                .as_slice()
+                .iter()
+                .copied()
+                .map(KvmMsrEntryState::from)
+                .collect(),
             debug_regs,
             lapic,
             mp_state,
@@ -1365,12 +1403,36 @@ impl Vcpu {
             vcpu_events,
             xcrs,
             xsave,
+            tsc_khz,
+            host_realtime_ns,
         })
+    }
+
+    /// Captures a bounded backend payload while running on the owning vCPU thread.
+    #[cfg(target_arch = "x86_64")]
+    fn capture_execution_state(&self) -> Result<Vec<u8>> {
+        let state = self.save_state()?;
+        bincode::serde::encode_to_vec(&state, bincode::config::standard().with_limit::<1048576>())
+            .map_err(|error| Error::StateCodec(error.to_string()))
+    }
+
+    /// Restores a backend payload while running on the owning vCPU thread.
+    #[cfg(target_arch = "x86_64")]
+    fn restore_execution_state(&mut self, bytes: &[u8]) -> Result<()> {
+        let (state, consumed): (VcpuState, usize) = bincode::serde::decode_from_slice(
+            bytes,
+            bincode::config::standard().with_limit::<1048576>(),
+        )
+        .map_err(|error| Error::StateCodec(error.to_string()))?;
+        if consumed != bytes.len() {
+            return Err(Error::StateCodec("trailing vCPU state bytes".to_string()));
+        }
+        self.restore_state(state)
     }
 
     #[allow(unused)]
     #[cfg(target_arch = "x86_64")]
-    fn restore_state(&self, state: VcpuState) -> Result<()> {
+    fn restore_state(&mut self, state: VcpuState) -> Result<()> {
         /*
          * Ordering requirements:
          *
@@ -1393,9 +1455,29 @@ impl Vcpu {
          * SET_LAPIC must come before SET_MSRS, because the TSC deadline MSR
          * only restores successfully, when the LAPIC is correctly configured.
          */
+        if state.cpuid.len() > KVM_MAX_CPUID_ENTRIES || state.msrs.len() > KVM_MAX_MSR_ENTRIES {
+            return Err(Error::StateCodec(
+                "KVM execution state exceeds the supported register inventory".to_string(),
+            ));
+        }
+        let mut cpuid =
+            CpuId::new(state.cpuid.len()).map_err(|error| Error::StateCodec(error.to_string()))?;
+        for (target, source) in cpuid.as_mut_slice().iter_mut().zip(&state.cpuid) {
+            *target = (*source).into();
+        }
+        let destination_supports_xss = self.msr_list.as_slice().contains(&MSR_IA32_XSS);
+        let (xss, generic_msr_states) = split_restored_msrs(&state.msrs, destination_supports_xss)?;
+        let mut msrs = Msrs::new(generic_msr_states.len())
+            .map_err(|error| Error::StateCodec(error.to_string()))?;
+        for (target, source) in msrs.as_mut_slice().iter_mut().zip(&generic_msr_states) {
+            *target = (*source).into();
+        }
+
+        self.fd.set_cpuid2(&cpuid).map_err(Error::VcpuSetCpuid)?;
+        self.cpuid = cpuid;
         self.fd
-            .set_cpuid2(&state.cpuid)
-            .map_err(Error::VcpuSetCpuid)?;
+            .set_tsc_khz(state.tsc_khz)
+            .map_err(Error::VcpuSetTscKhz)?;
         self.fd
             .set_mp_state(state.mp_state)
             .map_err(Error::VcpuSetMpState)?;
@@ -1403,6 +1485,16 @@ impl Vcpu {
         self.fd
             .set_sregs(&state.sregs)
             .map_err(Error::VcpuSetSregs)?;
+        if let Some(xss) = xss {
+            let xss = Msrs::from_entries(&[xss.into()])
+                .map_err(|error| Error::StateCodec(error.to_string()))?;
+            let restored_xss = self.fd.set_msrs(&xss).map_err(Error::VcpuSetMsrs)?;
+            if restored_xss != 1 {
+                return Err(Error::StateCodec(
+                    "KVM did not restore the required IA32_XSS state".to_string(),
+                ));
+            }
+        }
         unsafe {
             self.fd
                 .set_xsave(&state.xsave)
@@ -1415,7 +1507,29 @@ impl Vcpu {
         self.fd
             .set_lapic(&state.lapic)
             .map_err(Error::VcpuSetLapic)?;
-        self.fd.set_msrs(&state.msrs).map_err(Error::VcpuSetMsrs)?;
+        // Guest time may use the architectural TSC directly, not kvmclock.
+        // Replaying its old value freezes wall time at capture. Preserve elapsed
+        // time across hosts using their synchronized realtime clocks and the
+        // saved virtual TSC frequency (kHz -> ticks per nanosecond).
+        // The hosts' clocks may differ by a little more than the move took.
+        let elapsed_ns = utils::time::get_time(utils::time::ClockType::Real)
+            .saturating_sub(state.host_realtime_ns);
+        let elapsed_ticks =
+            u64::try_from(u128::from(elapsed_ns) * u128::from(state.tsc_khz) / 1_000_000)
+                .map_err(|_| Error::StateCodec("elapsed TSC time overflow".into()))?;
+        let tsc = msrs
+            .as_mut_slice()
+            .iter_mut()
+            .find(|msr| msr.index == arch_gen::x86::msr_index::MSR_IA32_TSC)
+            .ok_or_else(|| Error::StateCodec("the state has no IA32_TSC".into()))?;
+        tsc.data = tsc.data.wrapping_add(elapsed_ticks);
+        let restored_msrs = self.fd.set_msrs(&msrs).map_err(Error::VcpuSetMsrs)?;
+        if restored_msrs != msrs.as_slice().len() {
+            return Err(Error::StateCodec(format!(
+                "KVM restored {restored_msrs} of {} MSRs",
+                msrs.as_slice().len()
+            )));
+        }
         self.fd
             .set_vcpu_events(&state.vcpu_events)
             .map_err(Error::VcpuSetVcpuEvents)?;
@@ -1599,8 +1713,16 @@ impl Vcpu {
         // By default don't change state.
         let mut state = StateMachine::next(Self::running);
 
+        // A rest leaves the state as it is, but its kick may have covered the
+        // next event too, so look for that one before entering the guest again.
+        let mut event = self.event_receiver.try_recv();
+        while let Ok(VcpuEvent::Rest { until }) = event {
+            thread::sleep(until.saturating_duration_since(Instant::now()));
+            event = self.event_receiver.try_recv();
+        }
+
         // Break this emulation loop on any transition request/external event.
-        match self.event_receiver.try_recv() {
+        match event {
             // Running ---- Pause ----> Paused
             Ok(VcpuEvent::Pause) => {
                 // Nothing special to do.
@@ -1619,11 +1741,26 @@ impl Vcpu {
                     .send(VcpuResponse::Resumed)
                     .expect("failed to send resume status");
             }
+            #[cfg(target_arch = "x86_64")]
+            Ok(VcpuEvent::CaptureState { request_id }) => {
+                let _ = self.response_sender.send(VcpuResponse::CapturedState {
+                    request_id,
+                    result: Err("vCPU must be paused before capture".into()),
+                });
+            }
+            #[cfg(target_arch = "x86_64")]
+            Ok(VcpuEvent::RestoreState { request_id, .. }) => {
+                let _ = self.response_sender.send(VcpuResponse::RestoredState {
+                    request_id,
+                    result: Err("vCPU must be paused before restore".into()),
+                });
+            }
             // Unhandled exit of the other end.
             Err(TryRecvError::Disconnected) => {
                 // Move to 'exited' state.
                 state = self.exit(FC_EXIT_CODE_GENERIC_ERROR);
             }
+            Ok(VcpuEvent::Rest { .. }) => unreachable!("rests are taken above"),
             // All other events or lack thereof have no effect on current 'running' state.
             Err(TryRecvError::Empty) => (),
         }
@@ -1643,8 +1780,33 @@ impl Vcpu {
                 // Move to 'running' state.
                 StateMachine::next(Self::running)
             }
-            // All other events have no effect on current 'paused' state.
-            Ok(_) => StateMachine::next(Self::paused),
+            Ok(VcpuEvent::Pause) => {
+                let _ = self.response_sender.send(VcpuResponse::Paused);
+                StateMachine::next(Self::paused)
+            }
+            // A paused vCPU rests already.
+            Ok(VcpuEvent::Rest { .. }) => StateMachine::next(Self::paused),
+            #[cfg(target_arch = "x86_64")]
+            Ok(VcpuEvent::CaptureState { request_id }) => {
+                let result = self.capture_execution_state().map_err(|e| e.to_string());
+                let _ = self
+                    .response_sender
+                    .send(VcpuResponse::CapturedState { request_id, result });
+                StateMachine::next(Self::paused)
+            }
+            #[cfg(target_arch = "x86_64")]
+            Ok(VcpuEvent::RestoreState {
+                request_id,
+                payload,
+            }) => {
+                let result = self
+                    .restore_execution_state(&payload)
+                    .map_err(|e| e.to_string());
+                let _ = self
+                    .response_sender
+                    .send(VcpuResponse::RestoredState { request_id, result });
+                StateMachine::next(Self::paused)
+            }
             // Unhandled exit of the other end.
             Err(_) => {
                 // Move to 'exited' state.
@@ -1695,6 +1857,39 @@ impl Vcpu {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+const MSR_IA32_XSS: u32 = 0x0000_0da0;
+
+#[cfg(target_arch = "x86_64")]
+fn split_restored_msrs(
+    saved: &[KvmMsrEntryState],
+    destination_supports_xss: bool,
+) -> Result<(Option<KvmMsrEntryState>, Vec<KvmMsrEntryState>)> {
+    let mut xss = None;
+    let mut generic = Vec::with_capacity(saved.len());
+    for entry in saved {
+        if entry.index == MSR_IA32_XSS {
+            if xss.replace(*entry).is_some() {
+                return Err(Error::StateCodec(
+                    "KVM execution state contains duplicate IA32_XSS entries".to_string(),
+                ));
+            }
+        } else {
+            generic.push(*entry);
+        }
+    }
+
+    match (destination_supports_xss, xss) {
+        (true, None) => Err(Error::StateCodec(
+            "KVM execution state is missing required IA32_XSS state".to_string(),
+        )),
+        (false, Some(_)) => Err(Error::StateCodec(
+            "destination KVM does not support saved IA32_XSS state".to_string(),
+        )),
+        (_, xss) => Ok((xss, generic)),
+    }
+}
+
 impl Drop for Vcpu {
     fn drop(&mut self) {
         let _ = self.reset_thread_local_data();
@@ -1702,10 +1897,11 @@ impl Drop for Vcpu {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[derive(Serialize, Deserialize)]
 /// Structure holding VCPU kvm state.
 pub struct VcpuState {
-    cpuid: CpuId,
-    msrs: Msrs,
+    cpuid: Vec<KvmCpuidEntryState>,
+    msrs: Vec<KvmMsrEntryState>,
     debug_regs: kvm_debugregs,
     lapic: kvm_lapic_state,
     mp_state: kvm_mp_state,
@@ -1714,6 +1910,83 @@ pub struct VcpuState {
     vcpu_events: kvm_vcpu_events,
     xcrs: kvm_xcrs,
     xsave: kvm_xsave,
+    tsc_khz: u32,
+    host_realtime_ns: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct KvmCpuidEntryState {
+    function: u32,
+    index: u32,
+    flags: u32,
+    eax: u32,
+    ebx: u32,
+    ecx: u32,
+    edx: u32,
+    padding: [u32; 3],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl From<kvm_cpuid_entry2> for KvmCpuidEntryState {
+    fn from(entry: kvm_cpuid_entry2) -> Self {
+        Self {
+            function: entry.function,
+            index: entry.index,
+            flags: entry.flags,
+            eax: entry.eax,
+            ebx: entry.ebx,
+            ecx: entry.ecx,
+            edx: entry.edx,
+            padding: entry.padding,
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl From<KvmCpuidEntryState> for kvm_cpuid_entry2 {
+    fn from(entry: KvmCpuidEntryState) -> Self {
+        Self {
+            function: entry.function,
+            index: entry.index,
+            flags: entry.flags,
+            eax: entry.eax,
+            ebx: entry.ebx,
+            ecx: entry.ecx,
+            edx: entry.edx,
+            padding: entry.padding,
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct KvmMsrEntryState {
+    index: u32,
+    reserved: u32,
+    data: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl From<kvm_msr_entry> for KvmMsrEntryState {
+    fn from(entry: kvm_msr_entry) -> Self {
+        Self {
+            index: entry.index,
+            reserved: entry.reserved,
+            data: entry.data,
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl From<KvmMsrEntryState> for kvm_msr_entry {
+    fn from(entry: KvmMsrEntryState) -> Self {
+        Self {
+            index: entry.index,
+            reserved: entry.reserved,
+            data: entry.data,
+        }
+    }
 }
 
 // Allow currently unused Pause and Exit events. These will be used by the vmm later on.
@@ -1725,7 +1998,13 @@ pub enum VcpuEvent {
     Pause,
     /// Event that should resume the Vcpu.
     Resume,
-    // Serialize and Deserialize to follow after we get the support from kvm-ioctls.
+    /// Keeps a running vCPU out of the guest until then. It has no response,
+    /// and one that arrives late does nothing.
+    Rest { until: Instant },
+    #[cfg(target_arch = "x86_64")]
+    CaptureState { request_id: u64 },
+    #[cfg(target_arch = "x86_64")]
+    RestoreState { request_id: u64, payload: Vec<u8> },
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1737,6 +2016,16 @@ pub enum VcpuResponse {
     Resumed,
     /// Vcpu is stopped.
     Exited(u8),
+    #[cfg(target_arch = "x86_64")]
+    CapturedState {
+        request_id: u64,
+        result: std::result::Result<Vec<u8>, String>,
+    },
+    #[cfg(target_arch = "x86_64")]
+    RestoredState {
+        request_id: u64,
+        result: std::result::Result<(), String>,
+    },
 }
 
 /// Wrapper over Vcpu that hides the underlying interactions with the Vcpu thread.
@@ -1848,6 +2137,47 @@ mod tests {
         }
 
         (vm, vcpu, gm)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn execution_state_survives_source_vm_destruction() {
+        let payload = {
+            let (_vm, mut cpu, mem) = setup_vcpu(0x10000);
+            let config = VcpuConfig {
+                vcpu_count: 1,
+                ht_enabled: false,
+                cpu_template: None,
+                nested_enabled: false,
+            };
+            cpu.configure_x86_64(&mem, GuestAddress(0), &config, true)
+                .unwrap();
+            let mut regs = cpu.fd.get_regs().unwrap();
+            regs.rax = 0x1357_9bdf_2468_ace0;
+            regs.rbx = 0xfedc_ba98_7654_3210;
+            regs.rip = 0x8000;
+            cpu.fd.set_regs(&regs).unwrap();
+            cpu.capture_execution_state().unwrap()
+        };
+        // The source KVM VM and every source vCPU have been dropped.
+        let (_vm, mut destination, mem) = setup_vcpu(0x10000);
+        let config = VcpuConfig {
+            vcpu_count: 1,
+            ht_enabled: false,
+            cpu_template: None,
+            nested_enabled: false,
+        };
+        destination
+            .configure_x86_64(&mem, GuestAddress(0), &config, true)
+            .unwrap();
+        destination.restore_execution_state(&payload).unwrap();
+        let regs = destination.fd.get_regs().unwrap();
+        assert_eq!(regs.rax, 0x1357_9bdf_2468_ace0);
+        assert_eq!(regs.rbx, 0xfedc_ba98_7654_3210);
+        assert_eq!(regs.rip, 0x8000);
+        let mut invalid = payload;
+        invalid.push(0);
+        assert!(destination.restore_execution_state(&invalid).is_err());
     }
 
     #[test]
@@ -2034,6 +2364,43 @@ mod tests {
         handle.join().expect("failed to join thread");
         // Verify that the Vcpu saw its kvm immediate-exit as set.
         assert!(success.load(Ordering::Acquire));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_rest_delays_a_running_vcpu_and_the_pause_behind_it() {
+        Vcpu::register_kick_signal_handler();
+        let (_vm, vcpu, mem) = setup_vcpu(0x10000);
+        // An endless loop in real mode: `jmp $`.
+        vm_memory::Bytes::write_slice(&mem, &[0xeb, 0xfe], GuestAddress(0x1000)).unwrap();
+        let mut sregs = vcpu.fd.get_sregs().unwrap();
+        sregs.cs.base = 0;
+        sregs.cs.selector = 0;
+        vcpu.fd.set_sregs(&sregs).unwrap();
+        let mut regs = vcpu.fd.get_regs().unwrap();
+        regs.rip = 0x1000;
+        regs.rflags = 2;
+        vcpu.fd.set_regs(&regs).unwrap();
+        let handle = vcpu.start_threaded().unwrap();
+        let answer = || {
+            handle
+                .response_receiver()
+                .recv_timeout(Duration::from_secs(1))
+        };
+        handle.send_event(VcpuEvent::Resume).unwrap();
+        assert_eq!(answer(), Ok(VcpuResponse::Resumed));
+
+        let until = Instant::now() + Duration::from_millis(100);
+        handle.send_event(VcpuEvent::Rest { until }).unwrap();
+        handle.send_event(VcpuEvent::Pause).unwrap();
+        assert_eq!(answer(), Ok(VcpuResponse::Paused));
+        assert!(Instant::now() >= until);
+
+        // A paused vCPU ignores a rest.
+        let until = Instant::now() + Duration::from_secs(60);
+        handle.send_event(VcpuEvent::Rest { until }).unwrap();
+        handle.send_event(VcpuEvent::Resume).unwrap();
+        assert_eq!(answer(), Ok(VcpuResponse::Resumed));
     }
 
     #[test]

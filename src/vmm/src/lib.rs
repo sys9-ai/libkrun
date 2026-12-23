@@ -18,6 +18,8 @@ pub mod builder;
 pub(crate) mod device_manager;
 #[cfg(all(target_os = "linux", feature = "blk"))]
 pub mod disk_slot;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod live_move;
 #[cfg(target_os = "linux")]
 mod private_socket;
 /// Resource store for configured microVM resources.
@@ -204,6 +206,8 @@ pub struct Vmm {
     kernel_cmdline: KernelCmdline,
 
     vcpus_handles: Vec<VcpuHandle>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    execution_control: live_move::ExecutionControl,
     exit_evt: EventFd,
     vm: Vm,
     exit_observers: Vec<Arc<Mutex<dyn VmmExitObserver>>>,
@@ -226,7 +230,12 @@ impl Vmm {
     }
 
     /// Starts the microVM vcpus.
-    pub fn start_vcpus(&mut self, mut vcpus: Vec<Vcpu>) -> Result<()> {
+    pub fn start_vcpus(&mut self, vcpus: Vec<Vcpu>) -> Result<()> {
+        self.start_vcpus_paused(vcpus)?;
+        self.resume_vcpus()
+    }
+
+    pub fn start_vcpus_paused(&mut self, mut vcpus: Vec<Vcpu>) -> Result<()> {
         let vcpu_count = vcpus.len();
 
         Vcpu::register_kick_signal_handler();
@@ -240,28 +249,33 @@ impl Vmm {
                 .push(vcpu.start_threaded().map_err(Error::VcpuHandle)?);
         }
 
-        // The vcpus start off in the `Paused` state, let them run.
-        self.resume_vcpus()?;
+        // Restore may populate execution state before releasing these threads.
 
         Ok(())
     }
 
-    /// Sends a resume command to the vcpus.
+    /// Sends a resume command to the vcpus. They also resume from a pause or a
+    /// capture that was given up, whose late answers are dropped here.
     #[cfg(target_os = "linux")]
     pub fn resume_vcpus(&mut self) -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         for handle in self.vcpus_handles.iter() {
             handle
                 .send_event(VcpuEvent::Resume)
                 .map_err(Error::VcpuEvent)?;
         }
         for handle in self.vcpus_handles.iter() {
-            match handle
-                .response_receiver()
-                .recv_timeout(Duration::from_millis(1000))
-            {
-                Ok(VcpuResponse::Resumed) => (),
-                _ => return Err(Error::VcpuResume),
+            loop {
+                match handle.response_receiver().recv_deadline(deadline) {
+                    Ok(VcpuResponse::Resumed) => break,
+                    Ok(VcpuResponse::Exited(_)) | Err(_) => return Err(Error::VcpuResume),
+                    Ok(_) => (),
+                }
             }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.execution_control.paused = false;
         }
         Ok(())
     }

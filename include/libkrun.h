@@ -118,6 +118,49 @@ int32_t krun_set_vm_config(uint32_t ctx_id, uint8_t num_vcpus, uint32_t ram_mib)
  */
 int32_t krun_set_root(uint32_t ctx_id, const char *root_path);
 
+/*
+ * Live moves of a running VM between Linux/amd64 hosts. See the documentation of
+ * src/vmm/src/live_move.rs for the protocols on the two sockets.
+ */
+
+/**
+ * Lets a mover on this host move the running VM away.
+ *
+ * Arguments:
+ *  "ctx_id"      - the configuration context ID.
+ *  "socket_path" - the Unix socket the VMM listens on for the mover.
+ *
+ * Returns:
+ *  Zero on success or a negative error number on failure.
+ */
+int32_t krun_set_move_socket(uint32_t ctx_id, const char *socket_path);
+
+/**
+ * Builds the VM paused, to continue one that moves here, instead of booting.
+ * The VMM removes the socket when the VM runs.
+ *
+ * Arguments:
+ *  "ctx_id"      - the configuration context ID.
+ *  "socket_path" - the Unix socket the VMM listens on for the mover.
+ *
+ * Returns:
+ *  Zero on success or a negative error number on failure.
+ */
+int32_t krun_set_move_in_socket(uint32_t ctx_id, const char *socket_path);
+
+/**
+ * Describes what this host offers to moved VMs. Hosts with the same text can
+ * exchange running VMs.
+ *
+ * Arguments:
+ *  "buffer"   - receives the text and a final NUL.
+ *  "capacity" - the size of the buffer; 16384 bytes are enough.
+ *
+ * Returns:
+ *  Zero on success or a negative error number on failure.
+ */
+int32_t krun_get_move_profile(char *buffer, size_t capacity);
+
 /**
  * DEPRECATED. Use krun_add_disk instead.
  *

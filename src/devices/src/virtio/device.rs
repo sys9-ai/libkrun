@@ -5,7 +5,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the THIRD-PARTY file.
 
+use std::io;
 use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use super::{ActivateResult, InterruptTransport, Queue};
 use crate::virtio::AsAny;
@@ -77,7 +80,80 @@ pub struct VirtioShmRegion {
 /// device. The transport constructs queues based on queue_config() and passes them to the device
 /// during activation, transferring ownership. After reset, the transport recreates queues
 /// from queue_config() for the next negotiation cycle.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct DeviceSnapshot {
+    pub queues: Vec<super::QueueState>,
+    pub payload: Vec<u8>,
+}
+
+/// How long a device may take to stop. A request that waits for slow storage
+/// cannot be taken back, and must not keep the whole VM paused meanwhile.
+pub(super) const STOP_LIMIT: Duration = Duration::from_secs(2);
+
+/// Stops a device's worker and returns it, or None if there is none. At the
+/// limit it fails and leaves the worker `stopping`; another call then waits on.
+pub(super) fn stop_worker<T>(
+    worker: &mut Option<JoinHandle<T>>,
+    stopping: &mut bool,
+    stop_fd: &EventFd,
+    limit: Option<Duration>,
+) -> io::Result<Option<T>> {
+    let Some(thread) = worker.as_ref() else {
+        return Ok(None);
+    };
+    if !*stopping {
+        stop_fd.write(1)?;
+        *stopping = true;
+    }
+    let started = Instant::now();
+    while limit.is_some() && !thread.is_finished() {
+        if limit.is_some_and(|limit| started.elapsed() >= limit) {
+            return Err(io::Error::other("a device still waits for its storage"));
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    *stopping = false;
+    let stopped = worker.take().unwrap().join();
+    stopped
+        .map(Some)
+        .map_err(|_| io::Error::other("device worker panicked"))
+}
+
 pub trait VirtioDevice: AsAny + Send {
+    /// Stop all background guest-memory access before returning. After an
+    /// error `resume` makes the device go on, whatever had stopped.
+    fn quiesce(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::other(format!(
+            "{} does not support checkpoints",
+            self.device_name()
+        )))
+    }
+
+    fn capture_state(&self, _directory: &std::path::Path) -> std::io::Result<DeviceSnapshot> {
+        Err(std::io::Error::other(
+            "device checkpoint capture is unsupported",
+        ))
+    }
+
+    /// Prepare backend state before the transport activates restored queues.
+    fn restore_state(
+        &mut self,
+        _payload: &[u8],
+        _directory: &std::path::Path,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::other(
+            "device checkpoint restore is unsupported",
+        ))
+    }
+
+    /// Undo `quiesce`. It may have to wait for a request that kept the device
+    /// from stopping in time.
+    fn resume(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::other(
+            "device checkpoint resume is unsupported",
+        ))
+    }
+
     /// Get the available features offered by device.
     fn avail_features(&self) -> u64;
 

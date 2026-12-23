@@ -128,6 +128,11 @@ pub enum VsockConfig {
 /// held in the Vmm.
 #[derive(Default)]
 pub struct VmResources {
+    /// Private local socket that receives a moved VM's execution, instead of a
+    /// boot.
+    pub move_in_socket: Option<PathBuf>,
+    /// Private local socket through which a mover takes the running VM away.
+    pub move_socket: Option<PathBuf>,
     /// Private local socket that binds disks to empty block slots.
     #[cfg(target_os = "linux")]
     pub disk_slot_socket: Option<PathBuf>,
@@ -411,6 +416,8 @@ mod tests {
 
     fn default_vm_resources() -> VmResources {
         VmResources {
+            move_in_socket: None,
+            move_socket: None,
             #[cfg(target_os = "linux")]
             disk_slot_socket: None,
             vm_config: VmConfig::default(),

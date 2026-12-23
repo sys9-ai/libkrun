@@ -2677,6 +2677,62 @@ pub unsafe extern "C" fn krun_set_kernel_console(ctx_id: u32, console_id: *const
     KRUN_SUCCESS
 }
 
+/// Let a mover on this host move the running VM away, through a private Unix
+/// socket (see `vmm::live_move::MoveEndpoint`).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[allow(clippy::missing_safety_doc)]
+#[no_mangle]
+pub unsafe extern "C" fn krun_set_move_socket(ctx_id: u32, path: *const c_char) -> i32 {
+    let path = match CStr::from_ptr(path).to_str() {
+        Ok(path) => PathBuf::from(path),
+        Err(_) => return -libc::EINVAL,
+    };
+    match CTX_MAP.lock().unwrap().entry(ctx_id) {
+        Entry::Occupied(mut ctx_cfg) => ctx_cfg.get_mut().vmr.move_socket = Some(path),
+        Entry::Vacant(_) => return -libc::ENOENT,
+    }
+
+    KRUN_SUCCESS
+}
+
+/// Build this VM paused and receive another VM's execution through this Unix
+/// socket (see `vmm::live_move::receive`) instead of booting a guest.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[allow(clippy::missing_safety_doc)]
+#[no_mangle]
+pub unsafe extern "C" fn krun_set_move_in_socket(ctx_id: u32, path: *const c_char) -> i32 {
+    let path = match CStr::from_ptr(path).to_str() {
+        Ok(path) => PathBuf::from(path),
+        Err(_) => return -libc::EINVAL,
+    };
+    match CTX_MAP.lock().unwrap().entry(ctx_id) {
+        Entry::Occupied(mut ctx_cfg) => ctx_cfg.get_mut().vmr.move_in_socket = Some(path),
+        Entry::Vacant(_) => return -libc::ENOENT,
+    }
+
+    KRUN_SUCCESS
+}
+
+/// Writes what this host offers to running VMs of other hosts as text (see
+/// `vmm::live_move::host_profile`), with a final NUL. Hosts with the same text
+/// can exchange running VMs.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[allow(clippy::missing_safety_doc)]
+#[no_mangle]
+pub unsafe extern "C" fn krun_get_move_profile(buffer: *mut c_char, capacity: size_t) -> i32 {
+    let profile = match vmm::live_move::host_profile() {
+        Ok(profile) => profile,
+        Err(error) => return -error.raw_os_error().unwrap_or(libc::EIO),
+    };
+    if profile.len() >= capacity {
+        return -libc::ENOSPC;
+    }
+    std::ptr::copy_nonoverlapping(profile.as_ptr(), buffer.cast(), profile.len());
+    *buffer.add(profile.len()) = 0;
+
+    KRUN_SUCCESS
+}
+
 #[no_mangle]
 #[allow(unreachable_code)]
 pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
@@ -2849,6 +2905,17 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
 
     let (sender, _receiver) = unbounded();
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if (ctx_cfg.vmr.move_socket.is_some() || ctx_cfg.vmr.move_in_socket.is_some())
+        && (ctx_cfg.vmr.split_irqchip
+            || cfg!(feature = "tee")
+            || !ctx_cfg.vmr.serial_consoles.is_empty()
+            || ctx_cfg.vmr.firmware_config.is_some())
+    {
+        error!("A live move does not support this machine profile");
+        return -libc::EINVAL;
+    }
+
     let _vmm = match vmm::builder::build_microvm(
         &ctx_cfg.vmr,
         &mut event_manager,
@@ -2862,6 +2929,21 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
         }
     };
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(path) = &ctx_cfg.vmr.move_socket {
+        let endpoint = match vmm::live_move::MoveEndpoint::bind(path, _vmm.clone()) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                error!("Move socket: {error}");
+                return -libc::EINVAL;
+            }
+        };
+        if let Err(error) = event_manager.add_subscriber(Arc::new(Mutex::new(endpoint))) {
+            error!("Move socket event registration: {error:?}");
+            return -libc::EINVAL;
+        }
+    }
+
     #[cfg(all(feature = "blk", target_os = "linux"))]
     if let Some(path) = &ctx_cfg.vmr.disk_slot_socket {
         let endpoint = match vmm::disk_slot::DiskSlotEndpoint::bind(path, _vmm.clone()) {
@@ -2873,6 +2955,14 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
         };
         if let Err(error) = event_manager.add_subscriber(Arc::new(Mutex::new(endpoint))) {
             error!("Disk slot event registration: {error:?}");
+            return -libc::EINVAL;
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(path) = &ctx_cfg.vmr.move_in_socket {
+        if let Err(error) = vmm::live_move::receive(path, &_vmm) {
+            error!("Receive a moved VM: {error}");
             return -libc::EINVAL;
         }
     }

@@ -70,7 +70,7 @@ unsafe impl ByteValued for DiscardWriteData {}
 const IO_THREADS: usize = 16;
 
 pub struct BlockWorker {
-    device_queue: DeviceQueue,
+    pub(super) device_queue: DeviceQueue,
     interrupt: InterruptTransport,
     mem: GuestMemoryMmap,
     pub(super) disk: DiskProperties,

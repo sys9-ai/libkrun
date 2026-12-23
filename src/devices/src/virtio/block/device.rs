@@ -39,6 +39,7 @@ use super::{
     Error, NUM_QUEUES, QUEUE_CONFIG, SECTOR_SHIFT, SECTOR_SIZE,
 };
 
+use crate::virtio::device::{stop_worker, STOP_LIMIT};
 use crate::virtio::{
     block::{ImageType, SyncMode},
     ActivateError, InterruptTransport,
@@ -363,6 +364,15 @@ struct VirtioBlkConfig {
 // Safe because it only has data and has no implicit padding.
 unsafe impl ByteValued for VirtioBlkConfig {}
 
+#[derive(Clone)]
+struct OpenedImage {
+    path: String,
+    format: ImageType,
+    read_only: bool,
+    direct_io: bool,
+    sync_mode: SyncMode,
+}
+
 /// Virtio device for exposing block level read/write operations on a host file.
 pub struct Block {
     // Host file and properties.
@@ -372,10 +382,13 @@ pub struct Block {
     cache_type: CacheType,
     disk_image: Arc<RwLock<Image>>,
     disk_image_id: Vec<u8>,
+    /// How [`Block::new`] opened the image, for [`Block::reopen`].
+    opened: Option<OpenedImage>,
     /// No disk is bound yet (see [`Block::new_slot`]).
     is_empty_slot: bool,
     worker_thread: Option<JoinHandle<BlockWorker>>,
     paused_worker: Option<BlockWorker>,
+    worker_stopping: bool,
     worker_stopfd: EventFd,
 
     // Virtio fields.
@@ -406,6 +419,13 @@ impl Block {
         direct_io: bool,
         sync_mode: SyncMode,
     ) -> io::Result<Block> {
+        let opened = OpenedImage {
+            path: disk_image_path.clone(),
+            format: disk_image_format.clone(),
+            read_only: is_disk_read_only,
+            direct_io,
+            sync_mode: sync_mode.clone(),
+        };
         let mut open = OpenOptions::new();
         open.read(true).write(!is_disk_read_only);
         #[cfg(target_os = "linux")]
@@ -448,14 +468,40 @@ impl Block {
             raw_block,
             discard_alignment,
         };
-        Self::serving(
+        let mut block = Self::serving(
             id,
             partuuid,
             cache_type,
             backing,
             is_disk_read_only,
             sync_mode,
-        )
+        )?;
+        block.opened = Some(opened);
+        Ok(block)
+    }
+
+    /// Open the image file again: its content was replaced since the VM was
+    /// built, and formats such as qcow2 keep metadata in memory. The guest
+    /// must not have activated the device.
+    pub fn reopen(&mut self) -> io::Result<()> {
+        if self.is_activated() {
+            return Err(io::Error::other("cannot reopen an active block device"));
+        }
+        let opened = self
+            .opened
+            .clone()
+            .ok_or_else(|| io::Error::other("block device has no image file"))?;
+        *self = Self::new(
+            self.id.clone(),
+            self.partuuid.clone(),
+            self.cache_type,
+            opened.path,
+            opened.format,
+            opened.read_only,
+            opened.direct_io,
+            opened.sync_mode,
+        )?;
+        Ok(())
     }
 
     /// Create an empty slot that a writable raw Linux block device is bound
@@ -550,12 +596,14 @@ impl Block {
             cache_type,
             disk_image,
             disk_image_id: backing.image_id,
+            opened: None,
             is_empty_slot: false,
             avail_features,
             acked_features: 0u64,
             device_state: DeviceState::Inactive,
             worker_thread: None,
             paused_worker: None,
+            worker_stopping: false,
             worker_stopfd: EventFd::new(EFD_NONBLOCK)?,
         })
     }
@@ -634,7 +682,10 @@ impl Block {
 
         // Swap the backing while no request is in flight. Before activation,
         // and after a reset, there is no worker and activation serves `disk`.
-        self.quiesce()?;
+        if let Err(error) = self.quiesce() {
+            self.resume()?;
+            return Err(error);
+        }
         self.config.capacity = disk.nsectors();
         self.disk_image = Arc::clone(&disk.file);
         self.disk_image_id = disk.image_id.clone();
@@ -646,34 +697,6 @@ impl Block {
         }
         self.resume()?;
         Ok(self.config.capacity)
-    }
-
-    /// Stops the worker after the request in flight, keeping it to resume,
-    /// and makes everything written so far durable.
-    fn quiesce(&mut self) -> io::Result<()> {
-        if let Some(worker) = self.worker_thread.take() {
-            self.worker_stopfd.write(1)?;
-            self.paused_worker = Some(
-                worker
-                    .join()
-                    .map_err(|_| io::Error::other("block worker panicked"))?,
-            );
-        }
-        let disk = self
-            .disk_image
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        disk.flush()?;
-        disk.sync()?;
-        Ok(())
-    }
-
-    /// Restarts the worker [`Self::quiesce`] stopped.
-    fn resume(&mut self) -> io::Result<()> {
-        if let Some(worker) = self.paused_worker.take() {
-            self.worker_thread = Some(worker.run()?);
-        }
-        Ok(())
     }
 
     /// Provides the ID of this block device.
@@ -693,6 +716,73 @@ impl Block {
 }
 
 impl VirtioDevice for Block {
+    fn quiesce(&mut self) -> io::Result<()> {
+        if let Some(worker) = stop_worker(
+            &mut self.worker_thread,
+            &mut self.worker_stopping,
+            &self.worker_stopfd,
+            Some(STOP_LIMIT),
+        )? {
+            self.paused_worker = Some(worker);
+        }
+        let disk = self
+            .disk_image
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Metadata that an image format keeps in memory goes to the file, where
+        // others can read it. Making the disk durable is the caller's to decide:
+        // it can take as long as the storage behind the disk.
+        disk.flush()
+    }
+
+    fn capture_state(
+        &self,
+        _directory: &std::path::Path,
+    ) -> io::Result<crate::virtio::DeviceSnapshot> {
+        let worker = self
+            .paused_worker
+            .as_ref()
+            .ok_or_else(|| io::Error::other("block worker is not paused"))?;
+        let mut payload = self.config.as_slice().to_vec();
+        payload.extend_from_slice(&self.disk_image_id);
+        Ok(crate::virtio::DeviceSnapshot {
+            queues: vec![worker.device_queue.queue.capture_state()],
+            payload,
+        })
+    }
+
+    fn restore_state(&mut self, payload: &[u8], _directory: &std::path::Path) -> io::Result<()> {
+        let config = self.config.as_slice();
+        if payload.len() != config.len() + VIRTIO_BLK_ID_BYTES as usize
+            || &payload[..config.len()] != config
+        {
+            return Err(io::Error::other("checkpoint block geometry differs"));
+        }
+        self.disk_image_id = payload[config.len()..].to_vec();
+        if let Some(disk) = &mut self.disk {
+            disk.image_id = self.disk_image_id.clone();
+        }
+        Ok(())
+    }
+
+    fn resume(&mut self) -> io::Result<()> {
+        if self.worker_stopping {
+            self.paused_worker = stop_worker(
+                &mut self.worker_thread,
+                &mut self.worker_stopping,
+                &self.worker_stopfd,
+                None,
+            )?;
+        }
+        if let Some(worker) = self.paused_worker.take() {
+            self.worker_thread = Some(worker.run()?);
+        }
+        if self.is_activated() && self.worker_thread.is_none() {
+            return Err(io::Error::other("the block worker did not start again"));
+        }
+        Ok(())
+    }
+
     fn device_type(&self) -> u32 {
         TYPE_BLOCK
     }
@@ -1077,5 +1167,40 @@ mod slot_tests {
         slot.reset();
         drop(slot);
         disk.open(true).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// A worker that serves a request until `answered`, then stops if told to.
+    fn busy_worker(stop_fd: &EventFd) -> (JoinHandle<&'static str>, mpsc::Sender<()>) {
+        let stop_fd = stop_fd.try_clone().unwrap();
+        let (answered, answer) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            answer.recv().unwrap();
+            stop_fd.read().unwrap();
+            "stopped"
+        });
+        (worker, answered)
+    }
+
+    #[test]
+    fn a_worker_that_waits_for_storage_stops_after_its_answer() {
+        let stop_fd = EventFd::new(0).unwrap();
+        let (worker, answered) = busy_worker(&stop_fd);
+        let (mut worker, mut stopping) = (Some(worker), false);
+        let limit = Some(Duration::from_millis(20));
+
+        assert!(stop_worker(&mut worker, &mut stopping, &stop_fd, limit).is_err());
+        assert!(worker.is_some() && stopping);
+
+        answered.send(()).unwrap();
+        let stopped = stop_worker(&mut worker, &mut stopping, &stop_fd, None).unwrap();
+        assert_eq!(stopped, Some("stopped"));
+        assert!(worker.is_none() && !stopping);
     }
 }

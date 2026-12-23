@@ -829,6 +829,7 @@ pub fn build_microvm(
             &pio_device_manager.io_bus,
             &exit_evt,
             kernel_boot,
+            vm_resources.move_in_socket.is_some(),
             #[cfg(feature = "tee")]
             _sender,
         )
@@ -949,6 +950,8 @@ pub fn build_microvm(
         arch_memory_info,
         kernel_cmdline,
         vcpus_handles: Vec::new(),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        execution_control: crate::live_move::ExecutionControl::default(),
         exit_evt,
         exit_observers: Vec::new(),
         exit_code: exit_code.clone(),
@@ -1027,6 +1030,8 @@ pub fn build_microvm(
     #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
     attach_fs_devices(
         &mut vmm,
+        cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && (vm_resources.move_socket.is_some() || vm_resources.move_in_socket.is_some()),
         &vm_resources.fs,
         vm_resources.vm_config().vcpu_count.unwrap(),
         &mut _shm_manager,
@@ -1070,15 +1075,19 @@ pub fn build_microvm(
     // Write the kernel command line to guest memory. This is x86_64 specific, since on
     // aarch64 the command line will be specified through the FDT.
     #[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
-    load_cmdline(&vmm)?;
+    if vm_resources.move_in_socket.is_none() {
+        load_cmdline(&vmm)?;
+    }
 
-    vmm.configure_system(
-        vcpus.as_slice(),
-        &intc,
-        &payload_config.initrd_config,
-        &vm_resources.smbios_oem_strings,
-    )
-    .map_err(StartMicrovmError::Internal)?;
+    if vm_resources.move_in_socket.is_none() {
+        vmm.configure_system(
+            vcpus.as_slice(),
+            &intc,
+            &payload_config.initrd_config,
+            &vm_resources.smbios_oem_strings,
+        )
+        .map_err(StartMicrovmError::Internal)?;
+    }
 
     #[cfg(feature = "tee")]
     {
@@ -1114,6 +1123,16 @@ pub fn build_microvm(
         println!("Starting TEE/microVM.");
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if vm_resources.move_in_socket.is_some() {
+        // The caller receives the source's state before it resumes the vCPUs.
+        vmm.start_vcpus_paused(vcpus)
+            .map_err(StartMicrovmError::Internal)?;
+    } else {
+        vmm.start_vcpus(vcpus)
+            .map_err(StartMicrovmError::Internal)?;
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     vmm.start_vcpus(vcpus)
         .map_err(StartMicrovmError::Internal)?;
 
@@ -1536,6 +1555,31 @@ pub fn create_guest_memory(
             .map_err(StartMicrovmError::ShmCreate)?;
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if vm_resources.move_in_socket.is_some() {
+        let mut ram = arch_mem_regions;
+        if let Payload::KernelMmap = payload {
+            let kernel = vm_resources
+                .kernel_bundle
+                .as_ref()
+                .ok_or(StartMicrovmError::MissingKernelConfig)?;
+            ram.push((GuestAddress(kernel.guest_addr), kernel.size));
+        }
+        ram.sort_by_key(|(address, _)| address.raw_value());
+        // Nothing of a cold boot (kernel, GDT, cmdline, boot parameters) may be
+        // written here: every byte of this RAM comes from the source VM.
+        return Ok((
+            map_guest_memory(&ram, &shm_manager.regions())?,
+            arch_mem_info,
+            shm_manager,
+            PayloadConfig {
+                entry_addr: GuestAddress(0),
+                initrd_config: None,
+                kernel_cmdline: None,
+            },
+        ));
+    }
+
     let guest_mem = map_guest_memory(&arch_mem_regions, &shm_manager.regions())?;
 
     let (guest_mem, entry_addr, initrd_config, cmdline) =
@@ -1761,6 +1805,7 @@ fn create_vcpus_x86_64(
     io_bus: &devices::Bus,
     exit_evt: &EventFd,
     kernel_boot: bool,
+    restoring: bool,
     #[cfg(feature = "tee")] pm_sender: Sender<WorkerMessage>,
 ) -> super::Result<Vec<Vcpu>> {
     let mut vcpus = Vec::with_capacity(vcpu_config.vcpu_count as usize);
@@ -1777,8 +1822,10 @@ fn create_vcpus_x86_64(
         )
         .map_err(Error::Vcpu)?;
 
-        vcpu.configure_x86_64(guest_mem, entry_addr, vcpu_config, kernel_boot)
-            .map_err(Error::Vcpu)?;
+        if !restoring {
+            vcpu.configure_x86_64(guest_mem, entry_addr, vcpu_config, kernel_boot)
+                .map_err(Error::Vcpu)?;
+        }
 
         vcpus.push(vcpu);
     }
@@ -1912,6 +1959,7 @@ fn attach_mmio_device(
 #[allow(clippy::too_many_arguments)]
 fn attach_fs_devices(
     vmm: &mut Vmm,
+    _movable: bool,
     fs_devs: &[FsDeviceConfig],
     vcpus: u8,
     shm_manager: &mut ShmManager,
@@ -1936,6 +1984,11 @@ fn attach_fs_devices(
             )
             .unwrap(),
         ));
+
+        #[cfg(target_os = "linux")]
+        if _movable {
+            fs.lock().unwrap().make_movable();
+        }
 
         let id = format!("{}{}", String::from(fs.lock().unwrap().id()), i);
 
@@ -2425,6 +2478,7 @@ pub mod tests {
             &bus,
             &EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap(),
             true,
+            false,
         )
         .unwrap();
         assert_eq!(vcpu_vec.len(), vcpu_count as usize);
