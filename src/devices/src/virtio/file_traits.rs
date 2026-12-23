@@ -419,6 +419,9 @@ impl FileReadWriteAtVolatile for DiskProperties {
 
     fn read_vectored_at_volatile(&self, bufs: &[VolatileSlice], offset: u64) -> Result<usize> {
         let image = self.image();
+        // A live move depends on this copy: a direct read into guest RAM could
+        // land after its page was write-protected again, unseen by the tracking
+        // of written pages.
         let mut bounce = IoBuffer::new(bufs.iter().map(|b| b.len()).sum(), image.mem_align())?;
         if bounce.is_empty() {
             return Ok(0);

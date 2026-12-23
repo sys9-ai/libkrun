@@ -436,6 +436,7 @@ mod uffd {
     pub const MISSING: u64 = 1;
     pub const WRITE_PROTECT: u64 = 2;
     const FEATURE_WP_ASYNC: u64 = 1 << 15;
+    const NEW: libc::c_ulong = 0xaa00;
     const API: libc::c_ulong = 0xc018_aa3f;
     const REGISTER: libc::c_ulong = 0xc020_aa00;
 
@@ -457,10 +458,17 @@ mod uffd {
     /// `MISSING` reports faults on absent pages to the descriptor.
     /// `WRITE_PROTECT` lets the kernel resolve write faults by itself, so that
     /// PAGEMAP_SCAN can find the pages written since the last scan.
-    pub fn register(vmm: &Vmm, mode: u64) -> io::Result<OwnedFd> {
-        // SAFETY: the system call takes flags only and returns a new descriptor.
+    ///
+    /// `device` is /dev/userfaultfd, opened by the mover: a jailed VMM may
+    /// not call userfaultfd(2), and only this process can cover its own RAM.
+    pub fn register(vmm: &Vmm, device: std::fs::File, mode: u64) -> io::Result<OwnedFd> {
+        // SAFETY: the request takes flags only and returns a new descriptor.
         let raw = unsafe {
-            libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC | libc::O_NONBLOCK)
+            libc::ioctl(
+                device.as_raw_fd(),
+                NEW as _,
+                libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
         };
         if raw < 0 {
             return Err(io::Error::last_os_error());
@@ -469,7 +477,11 @@ mod uffd {
         let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
         let mut api = Api {
             api: 0xaa,
-            features: if mode == WRITE_PROTECT { FEATURE_WP_ASYNC } else { 0 },
+            features: if mode == WRITE_PROTECT {
+                FEATURE_WP_ASYNC
+            } else {
+                0
+            },
             ioctls: 0,
         };
         // SAFETY: the argument matches struct uffdio_api.
@@ -513,7 +525,9 @@ fn send_descriptor(stream: &UnixStream, fd: &OwnedFd) -> io::Result<()> {
         (*header).cmsg_level = libc::SOL_SOCKET;
         (*header).cmsg_type = libc::SCM_RIGHTS;
         (*header).cmsg_len = libc::CMSG_LEN(4) as _;
-        libc::CMSG_DATA(header).cast::<i32>().write_unaligned(fd.as_raw_fd());
+        libc::CMSG_DATA(header)
+            .cast::<i32>()
+            .write_unaligned(fd.as_raw_fd());
         libc::sendmsg(stream.as_raw_fd(), &message, 0)
     };
     if sent != payload.len() as isize {
@@ -531,13 +545,15 @@ fn read_command(stream: &mut BufReader<UnixStream>) -> io::Result<Option<String>
     if command.pop() != Some(b'\n') {
         return Err(io::Error::other("incomplete move command"));
     }
-    String::from_utf8(command).map(Some).map_err(io::Error::other)
+    String::from_utf8(command)
+        .map(Some)
+        .map_err(io::Error::other)
 }
 
 /// The source side of a move. Commands are lines on a private Unix socket:
 ///
 /// - `layout`: where guest RAM is mapped, as JSON.
-/// - `track`: a userfaultfd that makes PAGEMAP_SCAN report written pages.
+/// - `track`: after `OK`, receive /dev/userfaultfd, then send a userfaultfd that makes PAGEMAP_SCAN report written pages.
 /// - `freeze`: pause vCPUs and devices. From here on the event-manager thread
 ///   stays in this module, so no guest device callback can run.
 /// - `state`: everything except RAM, as `OK <length>` and that many bytes.
@@ -570,7 +586,9 @@ impl CheckpointEndpoint {
             match (command.as_str(), *frozen) {
                 ("layout", _) => writeln!(stream.get_mut(), "{}", vmm.layout())?,
                 ("track", false) => {
-                    let fd = uffd::register(&vmm, uffd::WRITE_PROTECT)?;
+                    stream.get_mut().write_all(b"OK\n")?;
+                    let device = receive_descriptor(stream.get_ref())?;
+                    let fd = uffd::register(&vmm, device, uffd::WRITE_PROTECT)?;
                     send_descriptor(stream.get_ref(), &fd)?;
                 }
                 ("freeze", false) => {
@@ -644,7 +662,6 @@ impl Subscriber for CheckpointEndpoint {
 }
 
 /// Receives one descriptor sent with a single byte.
-#[cfg(feature = "blk")]
 fn receive_descriptor(stream: &UnixStream) -> io::Result<std::fs::File> {
     use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags};
     let mut byte = [0u8];
@@ -693,7 +710,7 @@ fn change_block(
 /// The target side of a move: a VM that was built paused with empty RAM.
 /// It accepts one mover on `socket`, sends its `layout` line, then obeys:
 ///
-/// - `faults`: send a userfaultfd that reports faults on absent RAM.
+/// - `faults`: after `OK`, receive /dev/userfaultfd, then send a userfaultfd that reports faults on absent RAM.
 /// - `bind <block id>`: after `OK`, receive a block device's descriptor for an
 ///   empty slot. The disk reaches this host only once the source is paused.
 /// - `reopen <block id>`: the image file has its final content now.
@@ -726,7 +743,9 @@ fn receive_commands(
         let mut vmm = vmm.lock().unwrap();
         match command.split_once(' ').unwrap_or((&command, "")) {
             ("faults", "") => {
-                let fd = uffd::register(&vmm, uffd::MISSING)?;
+                stream.get_mut().write_all(b"OK\n")?;
+                let device = receive_descriptor(stream.get_ref())?;
+                let fd = uffd::register(&vmm, device, uffd::MISSING)?;
                 send_descriptor(stream.get_ref(), &fd)?;
             }
             #[cfg(feature = "blk")]
