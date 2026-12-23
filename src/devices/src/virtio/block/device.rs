@@ -648,8 +648,23 @@ impl Block {
         Ok(self.config.capacity)
     }
 
-    /// Stops the worker after the request in flight, keeping it to resume,
-    /// and makes everything written so far durable.
+    /// Provides the ID of this block device.
+    pub fn id(&self) -> &String {
+        &self.id
+    }
+
+    /// Provides the PARTUUID of this block device.
+    pub fn partuuid(&self) -> Option<&String> {
+        self.partuuid.as_ref()
+    }
+
+    /// Specifies if this block device is read only.
+    pub fn is_read_only(&self) -> bool {
+        self.avail_features & (1u64 << VIRTIO_BLK_F_RO) != 0
+    }
+}
+
+impl VirtioDevice for Block {
     fn quiesce(&mut self) -> io::Result<()> {
         if let Some(worker) = self.worker_thread.take() {
             self.worker_stopfd.write(1)?;
@@ -668,7 +683,36 @@ impl Block {
         Ok(())
     }
 
-    /// Restarts the worker [`Self::quiesce`] stopped.
+    fn capture_state(
+        &self,
+        _directory: &std::path::Path,
+    ) -> io::Result<crate::virtio::DeviceSnapshot> {
+        let worker = self
+            .paused_worker
+            .as_ref()
+            .ok_or_else(|| io::Error::other("block worker is not paused"))?;
+        let mut payload = self.config.as_slice().to_vec();
+        payload.extend_from_slice(&self.disk_image_id);
+        Ok(crate::virtio::DeviceSnapshot {
+            queues: vec![worker.device_queue.queue.capture_state()],
+            payload,
+        })
+    }
+
+    fn restore_state(&mut self, payload: &[u8], _directory: &std::path::Path) -> io::Result<()> {
+        let config = self.config.as_slice();
+        if payload.len() != config.len() + VIRTIO_BLK_ID_BYTES as usize
+            || &payload[..config.len()] != config
+        {
+            return Err(io::Error::other("checkpoint block geometry differs"));
+        }
+        self.disk_image_id = payload[config.len()..].to_vec();
+        if let Some(disk) = &mut self.disk {
+            disk.image_id = self.disk_image_id.clone();
+        }
+        Ok(())
+    }
+
     fn resume(&mut self) -> io::Result<()> {
         if let Some(worker) = self.paused_worker.take() {
             self.worker_thread = Some(worker.run()?);
@@ -676,23 +720,6 @@ impl Block {
         Ok(())
     }
 
-    /// Provides the ID of this block device.
-    pub fn id(&self) -> &String {
-        &self.id
-    }
-
-    /// Provides the PARTUUID of this block device.
-    pub fn partuuid(&self) -> Option<&String> {
-        self.partuuid.as_ref()
-    }
-
-    /// Specifies if this block device is read only.
-    pub fn is_read_only(&self) -> bool {
-        self.avail_features & (1u64 << VIRTIO_BLK_F_RO) != 0
-    }
-}
-
-impl VirtioDevice for Block {
     fn device_type(&self) -> u32 {
         TYPE_BLOCK
     }

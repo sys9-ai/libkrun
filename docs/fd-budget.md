@@ -19,7 +19,12 @@ after that baseline, it reserves the smaller of 1024 or half the remaining slots
 for transient operations and later VMM activity. All shares use the same atomic
 permit counter. File close precedes permit release, including delayed Arc drops.
 
-Retained inode descriptors, open handles, and exported duplicates are charged.
+Retained inode descriptors, open handles, exported duplicates, and descriptors
+reopened during checkpoint restore are charged. Restore also charges temporary
+unlinked-file pins that live across multiple reopen operations. The first restored
+handle of an unlinked inode takes over its pin and permit, avoiding a second
+retained charge for the same handoff. The checkpoint
+format does not store a budget; the target process acquires new permits.
 
 Open with truncation and create reserve before changing the host file. Creation
 reserves both a possible new inode and its open handle. Lookup of an already
@@ -53,12 +58,13 @@ error classification and production rollout are separate work.
 
 ## Verification
 
-On Linux, `make test-fd-budget` runs six subprocess-isolated tests: the
+On Linux, `make test-fd-budget` runs eight subprocess-isolated tests: the
 reclaim signal, revalidation and FORGET/RELEASE recovery, concurrent shares,
-low and changing limits, exported descriptor release, and a preopened proc
-directory after chroot. The last test requires CAP_SYS_CHROOT;
+low and changing limits, exported descriptor release, checkpoint restore
+accounting, same-limit restoration at capacity, and a preopened proc directory
+after chroot. The last test requires CAP_SYS_CHROOT;
 run it as root in Docker to exercise that boundary.
-`make test-fs` also covers the existing passthrough tests.
+`make test-fs` also covers the existing passthrough and checkpoint tests.
 
 The regression tests use production PassthroughFs operations. Run them on the
 unmodified base with only the test module added, then with the complete fix.
