@@ -2,8 +2,7 @@ use std::collections::HashMap;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::thread;
-use utils::eventfd::{EventFd, EFD_NONBLOCK};
+use utils::eventfd::EventFd;
 
 use super::super::Queue as VirtQueue;
 use super::muxer::{push_packet, MuxerRx, ProxyMap};
@@ -13,6 +12,7 @@ use super::tsi_stream::TsiStreamProxy;
 
 use crate::virtio::vsock::defs;
 use crate::virtio::vsock::unix::{UnixAcceptorProxy, UnixProxy};
+use crate::virtio::worker_thread::Work;
 use crate::virtio::InterruptTransport;
 use crossbeam_channel::Sender;
 use rand::{rng, rngs::ThreadRng, Rng};
@@ -20,7 +20,7 @@ use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use vm_memory::GuestMemoryMmap;
 
 pub struct MuxerThread {
-    pub(super) stop: Arc<EventFd>,
+    stop: Arc<EventFd>,
     initialized: bool,
     cid: u64,
     pub epoll: Epoll,
@@ -45,9 +45,10 @@ impl MuxerThread {
         interrupt: InterruptTransport,
         reaper_sender: Sender<u64>,
         unix_ipc_port_map: HashMap<u32, (PathBuf, bool)>,
+        stop: Arc<EventFd>,
     ) -> Self {
         MuxerThread {
-            stop: Arc::new(EventFd::new(EFD_NONBLOCK).expect("vsock stop eventfd")),
+            stop,
             initialized: false,
             cid,
             epoll,
@@ -59,13 +60,6 @@ impl MuxerThread {
             reaper_sender,
             unix_ipc_port_map,
         }
-    }
-
-    pub fn run(self) -> thread::JoinHandle<Self> {
-        thread::Builder::new()
-            .name("vsock muxer".into())
-            .spawn(|| self.work())
-            .unwrap()
     }
 
     fn send_credit_request(&self, credit_rx: MuxerRx) {
@@ -176,6 +170,10 @@ impl MuxerThread {
             };
         }
     }
+}
+
+impl Work for MuxerThread {
+    const THREAD_NAME: &'static str = "vsock muxer";
 
     fn work(mut self) -> Self {
         let mut thread_rng = rng();

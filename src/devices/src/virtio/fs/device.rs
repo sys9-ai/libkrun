@@ -4,7 +4,6 @@ use std::cmp;
 use std::io::Write;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::thread::JoinHandle;
 
 use utils::eventfd::{EventFd, EFD_NONBLOCK};
 #[cfg(target_os = "macos")]
@@ -20,8 +19,8 @@ use super::passthrough;
 use super::worker::FsWorker;
 use super::ExportTable;
 use super::{defs, defs::uapi};
+use crate::virtio::worker_thread::WorkerThread;
 #[cfg(target_os = "linux")]
-use crate::virtio::device::stop_worker;
 use crate::virtio::InterruptTransport;
 
 #[derive(Copy, Clone)]
@@ -58,8 +57,7 @@ pub struct Fs {
     passthrough_cfg: passthrough::Config,
     read_only: bool,
     vcpus: u8,
-    worker_thread: Option<JoinHandle<FsWorker>>,
-    paused_worker: Option<FsWorker>,
+    worker: WorkerThread<FsWorker>,
     restore_payload: Option<(Vec<u8>, std::path::PathBuf)>,
     worker_stopfd: EventFd,
     exit_code: Arc<AtomicI32>,
@@ -121,8 +119,7 @@ impl Fs {
             passthrough_cfg: fs_cfg,
             read_only,
             vcpus,
-            worker_thread: None,
-            paused_worker: None,
+            worker: WorkerThread::None,
             restore_payload: None,
             worker_stopfd: EventFd::new(EFD_NONBLOCK).map_err(FsError::EventFd)?,
             exit_code,
@@ -157,10 +154,7 @@ impl Fs {
 impl VirtioDevice for Fs {
     #[cfg(target_os = "linux")]
     fn quiesce(&mut self) -> std::io::Result<()> {
-        if let Some(worker) = stop_worker(&mut self.worker_thread, &self.worker_stopfd)? {
-            self.paused_worker = Some(worker);
-        }
-        Ok(())
+        self.worker.stop(&self.worker_stopfd)
     }
 
     #[cfg(target_os = "linux")]
@@ -168,10 +162,7 @@ impl VirtioDevice for Fs {
         &self,
         directory: &std::path::Path,
     ) -> std::io::Result<super::super::DeviceSnapshot> {
-        self.paused_worker
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("filesystem worker is not paused"))?
-            .capture_state(directory)
+        self.worker.stopped()?.capture_state(directory)
     }
 
     #[cfg(target_os = "linux")]
@@ -186,10 +177,7 @@ impl VirtioDevice for Fs {
 
     #[cfg(target_os = "linux")]
     fn resume(&mut self) -> std::io::Result<()> {
-        if let Some(worker) = self.paused_worker.take() {
-            self.worker_thread = Some(worker.run());
-        }
-        Ok(())
+        self.worker.resume(&self.worker_stopfd)
     }
 
     fn avail_features(&self) -> u64 {
@@ -244,7 +232,7 @@ impl VirtioDevice for Fs {
         interrupt: InterruptTransport,
         queues: Vec<DeviceQueue>,
     ) -> ActivateResult {
-        if self.worker_thread.is_some() {
+        if !matches!(self.worker, WorkerThread::None) {
             panic!("virtio_fs: worker thread already exists");
         }
 
@@ -280,11 +268,11 @@ impl VirtioDevice for Fs {
                 error!("virtio_fs: checkpoint restore failed: {e}");
                 ActivateError::BadActivate
             })?;
-            self.paused_worker = Some(worker);
+            self.worker = WorkerThread::Stopped(worker);
             self.device_state = DeviceState::Activated(mem, interrupt);
             return Ok(());
         }
-        self.worker_thread = Some(worker.run());
+        self.worker = WorkerThread::start(worker);
 
         self.device_state = DeviceState::Activated(mem, interrupt);
         Ok(())
@@ -299,13 +287,9 @@ impl VirtioDevice for Fs {
     }
 
     fn reset(&mut self) -> bool {
-        if let Some(worker) = self.worker_thread.take() {
-            let _ = self.worker_stopfd.write(1);
-            if let Err(e) = worker.join() {
-                error!("error waiting for worker thread: {e:?}");
-            }
+        if let Err(e) = self.worker.end(&self.worker_stopfd) {
+            error!("error waiting for worker thread: {e}");
         }
-        self.paused_worker = None;
         self.restore_payload = None;
         self.device_state = DeviceState::Inactive;
         true

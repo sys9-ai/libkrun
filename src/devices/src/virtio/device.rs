@@ -5,9 +5,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the THIRD-PARTY file.
 
-use std::io;
 use std::sync::Arc;
-use std::thread::JoinHandle;
 
 use super::{ActivateResult, InterruptTransport, Queue};
 use crate::virtio::AsAny;
@@ -83,22 +81,6 @@ pub struct VirtioShmRegion {
 pub struct DeviceSnapshot {
     pub queues: Vec<super::QueueState>,
     pub payload: Vec<u8>,
-}
-
-/// Ends a device's worker, whose requests take no longer than this host's own
-/// files and sockets, and returns it. None if no worker runs.
-pub(super) fn stop_worker<T>(
-    worker: &mut Option<JoinHandle<T>>,
-    stop_fd: &EventFd,
-) -> io::Result<Option<T>> {
-    let Some(thread) = worker.take() else {
-        return Ok(None);
-    };
-    stop_fd.write(1)?;
-    thread
-        .join()
-        .map(Some)
-        .map_err(|_| io::Error::other("device worker panicked"))
 }
 
 pub trait VirtioDevice: AsAny + Send {

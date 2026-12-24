@@ -18,7 +18,6 @@ use std::os::{fd::AsRawFd, linux::fs::MetadataExt};
 use std::path::PathBuf;
 use std::result;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 use imago::null::Null;
@@ -40,12 +39,9 @@ use super::{
 
 use crate::virtio::{
     block::{ImageType, SyncMode},
+    worker_thread::HOLD_LIMIT,
     ActivateError, InterruptTransport,
 };
-
-/// How long a pause waits for storage that is slow to answer, because the whole
-/// VM stands still meanwhile.
-const HOLD_LIMIT: Duration = Duration::from_secs(2);
 
 /// Configuration options for disk caching.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

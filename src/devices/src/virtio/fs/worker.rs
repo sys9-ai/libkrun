@@ -24,6 +24,7 @@ use super::fuse::{InHeader, Opcode};
 use super::passthrough::{self, PassthroughFs};
 use super::read_only::PassthroughFsRo;
 use super::server::Server;
+use crate::virtio::worker_thread::Work;
 use crate::virtio::{InterruptTransport, VirtioShmRegion};
 
 enum FsServer {
@@ -340,13 +341,10 @@ impl FsWorker {
             map_sender,
         })
     }
+}
 
-    pub fn run(self) -> thread::JoinHandle<Self> {
-        thread::Builder::new()
-            .name("fs worker".into())
-            .spawn(|| self.work())
-            .unwrap()
-    }
+impl Work for FsWorker {
+    const THREAD_NAME: &'static str = "fs worker";
 
     /// Serves requests on this thread and, as needed, up to
     /// `max_threads - 1` others.
@@ -376,7 +374,9 @@ impl FsWorker {
         thread::scope(|scope| self.serve_requests(scope, &pool, false));
         self
     }
+}
 
+impl FsWorker {
     /// Serves requests until the worker stops or, if `exits_when_idle`, until
     /// this thread retires once the share has been idle for
     /// `IDLE_THREAD_EXIT`.
@@ -809,8 +809,8 @@ mod tests {
             stop.try_clone().unwrap(),
             Arc::new(AtomicI32::new(0)),
         )
-        .unwrap()
-        .run();
+        .unwrap();
+        let worker = thread::spawn(|| worker.work());
         let mut guest = Guest {
             mem,
             queue: requests,

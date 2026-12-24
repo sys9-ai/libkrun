@@ -4,6 +4,7 @@ use crate::virtio::net::tap::Tap;
 use crate::virtio::net::unixgram::Unixgram;
 use crate::virtio::net::unixstream::Unixstream;
 use crate::virtio::net::{MAX_BUFFER_SIZE, QUEUE_SIZE};
+use crate::virtio::worker_thread::Work;
 use crate::virtio::{DeviceQueue, InterruptTransport};
 
 use super::backend::{NetBackend, ReadError, WriteError};
@@ -11,11 +12,11 @@ use super::device::{FrontendError, RxError, TxError, VirtioNetBackend};
 use super::VNET_HDR_LEN;
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::thread;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{cmp, result};
 use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
-use utils::eventfd::{EventFd, EFD_NONBLOCK};
+use utils::eventfd::EventFd;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 /// How long a frame may wait in one direction before the worker reports a
@@ -86,7 +87,7 @@ fn socket_queues(fd: RawFd) -> String {
 }
 
 pub struct NetWorker {
-    pub(super) stop: std::sync::Arc<EventFd>,
+    stop: Arc<EventFd>,
     rx_q: DeviceQueue,
     tx_q: DeviceQueue,
     interrupt: InterruptTransport,
@@ -115,6 +116,7 @@ impl NetWorker {
         mem: GuestMemoryMmap,
         _vnet_features: u64,
         cfg_backend: VirtioNetBackend,
+        stop: Arc<EventFd>,
     ) -> Result<Self, ConnectError> {
         let backend = match cfg_backend {
             VirtioNetBackend::UnixstreamFd(fd) => {
@@ -142,7 +144,7 @@ impl NetWorker {
         };
 
         Ok(Self {
-            stop: std::sync::Arc::new(EventFd::new(EFD_NONBLOCK).expect("network stop eventfd")),
+            stop,
             rx_q,
             tx_q,
 
@@ -163,13 +165,10 @@ impl NetWorker {
             tx_deferred: DeferredSince::default(),
         })
     }
+}
 
-    pub fn run(self) -> thread::JoinHandle<Self> {
-        thread::Builder::new()
-            .name("virtio-net worker".into())
-            .spawn(|| self.work())
-            .unwrap()
-    }
+impl Work for NetWorker {
+    const THREAD_NAME: &'static str = "virtio-net worker";
 
     fn work(mut self) -> Self {
         #[cfg(target_os = "macos")]
@@ -282,7 +281,9 @@ impl NetWorker {
             }
         }
     }
+}
 
+impl NetWorker {
     pub(crate) fn process_rx_queue_event(&mut self) {
         if let Err(e) = self.rx_q.event.read() {
             log::error!("Failed to get rx event from queue: {e:?}");
@@ -640,7 +641,7 @@ mod tests {
     use std::io::Write;
     use std::os::fd::IntoRawFd;
     use std::os::unix::net::UnixStream;
-    use std::sync::Arc;
+    use utils::eventfd::EFD_NONBLOCK;
 
     // The guest offers one receive buffer, then the backend sends two frames.
     // The second frame waits for a buffer. With VIRTIO_RING_F_EVENT_IDX the
@@ -669,6 +670,7 @@ mod tests {
             mem.clone(),
             0,
             VirtioNetBackend::UnixstreamFd(OwnedFd::from(worker_end).into_raw_fd()),
+            Arc::new(EventFd::new(EFD_NONBLOCK).unwrap()),
         )
         .unwrap();
 

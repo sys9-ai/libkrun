@@ -37,6 +37,7 @@ pub mod rng;
 #[cfg(feature = "snd")]
 pub mod snd;
 pub mod vsock;
+mod worker_thread;
 
 #[cfg(not(feature = "tee"))]
 pub use self::balloon::*;

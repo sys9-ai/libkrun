@@ -190,16 +190,12 @@ impl Vsock {
 }
 
 impl Vsock {
-    /// Sends VIRTIO_VSOCK_EVENT_TRANSPORT_RESET: the guest discards its
-    /// connections to the old host, keeps its listeners and accepts new
-    /// connections.
-    fn reset_transport(&mut self) -> std::io::Result<()> {
+    /// Leaves VIRTIO_VSOCK_EVENT_TRANSPORT_RESET for the guest, which then
+    /// discards its connections to the old host, keeps its listeners and accepts
+    /// new connections. `resume` interrupts it. Returns how many event buffers
+    /// are left.
+    fn place_reset(mem: &GuestMemoryMmap, events: &mut VirtQueue) -> std::io::Result<u16> {
         let no_buffer = || std::io::Error::other("the guest has no buffer for a vsock event");
-        let (DeviceState::Activated(mem, interrupt), Some(events)) =
-            (&self.device_state, &mut self.queue_event)
-        else {
-            return Err(std::io::Error::other("vsock is inactive"));
-        };
         let descriptor = events.pop(mem).ok_or_else(no_buffer)?;
         if !descriptor.is_write_only() || descriptor.len < 4 {
             return Err(no_buffer());
@@ -210,9 +206,7 @@ impl Vsock {
         events
             .add_used(mem, index, 4)
             .map_err(std::io::Error::other)?;
-        self.events_at_reset = events.len(mem);
-        interrupt.signal_used_queue();
-        Ok(())
+        Ok(events.len(mem))
     }
 
     /// Whether the guest has handled the transport reset of its restore. It
@@ -272,12 +266,11 @@ impl VirtioDevice for Vsock {
     }
 
     fn resume(&mut self) -> std::io::Result<()> {
-        if self.restoring {
-            self.reset_transport()?;
+        if let (true, DeviceState::Activated(_, interrupt)) = (self.restoring, &self.device_state) {
+            interrupt.signal_used_queue();
             self.restoring = false;
         }
-        self.muxer.resume();
-        Ok(())
+        self.muxer.resume()
     }
 
     fn avail_features(&self) -> u64 {
@@ -354,8 +347,15 @@ impl VirtioDevice for Vsock {
 
         // Extract queues from DeviceQueues and wrap in Arc<Mutex<>>.
         let mut queues_vec: Vec<VirtQueue> = queues.into_iter().map(|dq| dq.queue).collect();
-        // Note: EVQ (index 2) is currently unused, we just take it to maintain the vec.
-        self.queue_event = queues_vec.pop();
+        let mut event_queue = queues_vec.pop().unwrap();
+        if self.restoring {
+            // Here, so that a guest that cannot take it never leaves its host.
+            self.events_at_reset = Self::place_reset(&mem, &mut event_queue).map_err(|error| {
+                error!("vsock reset: {error}");
+                ActivateError::BadActivate
+            })?;
+        }
+        self.queue_event = Some(event_queue);
         let tx_queue = queues_vec.pop().unwrap();
         let rx_queue = queues_vec.pop().unwrap();
 
@@ -368,7 +368,10 @@ impl VirtioDevice for Vsock {
         );
 
         if !self.restoring {
-            self.muxer.resume();
+            self.muxer.resume().map_err(|error| {
+                error!("vsock muxer: {error}");
+                ActivateError::BadActivate
+            })?;
         }
         self.device_state = DeviceState::Activated(mem, interrupt);
 

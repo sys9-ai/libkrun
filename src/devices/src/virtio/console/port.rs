@@ -2,7 +2,8 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::{mem, thread};
+use std::time::Instant;
+use std::{io, mem, thread};
 
 use vm_memory::GuestMemoryMmap;
 
@@ -11,6 +12,7 @@ use crate::virtio::console::port_io::{PortInput, PortOutput};
 use crate::virtio::console::process_rx::process_rx;
 use crate::virtio::console::process_tx::process_tx;
 use crate::virtio::port_io::PortTerminalProperties;
+use crate::virtio::worker_thread::{wait_finished, HOLD_LIMIT};
 use crate::virtio::{InterruptTransport, Queue};
 
 pub struct PortDescription {
@@ -62,6 +64,8 @@ impl PortDescription {
 enum PortState {
     Inactive,
     Active {
+        /// Told to stop, but it had not when the limit passed.
+        stopping: bool,
         stopfd: utils::eventfd::EventFd,
         stop: Arc<AtomicBool>,
         rx_thread: Option<JoinHandle<Queue>>,
@@ -69,6 +73,21 @@ enum PortState {
         tx_thread: Option<JoinHandle<Queue>>,
         idle_tx: Option<Queue>,
     },
+}
+
+/// A queue of a port, or the thread that still has it.
+pub(crate) enum PortQueue {
+    Free(Queue),
+    Stopping(JoinHandle<Queue>),
+}
+
+impl PortQueue {
+    fn wait(self) -> Queue {
+        match self {
+            Self::Free(queue) => queue,
+            Self::Stopping(thread) => thread.join().unwrap(),
+        }
+    }
 }
 
 pub(crate) struct Port {
@@ -126,8 +145,8 @@ impl Port {
     pub fn start(
         &mut self,
         mem: GuestMemoryMmap,
-        rx_queue: Queue,
-        tx_queue: Queue,
+        rx_queue: PortQueue,
+        tx_queue: PortQueue,
         interrupt: InterruptTransport,
         control: Arc<ConsoleControl>,
     ) {
@@ -155,7 +174,14 @@ impl Port {
                 .name("console port".into())
                 .spawn(move || {
                     process_rx(
-                        mem, rx_queue, interrupt, input, control, port_id, stopfd, stop,
+                        mem,
+                        rx_queue.wait(),
+                        interrupt,
+                        input,
+                        control,
+                        port_id,
+                        stopfd,
+                        stop,
                     )
                 })
                 .unwrap()
@@ -164,58 +190,201 @@ impl Port {
         let tx_thread = output.map(|output| {
             let tx_queue = idle_tx.take().unwrap();
             let stop = stop.clone();
-            thread::spawn(move || process_tx(mem, tx_queue, interrupt, output, stop))
+            thread::spawn(move || process_tx(mem, tx_queue.wait(), interrupt, output, stop))
         });
 
         self.state = PortState::Active {
+            stopping: false,
             stopfd,
             stop,
             rx_thread,
             tx_thread,
-            idle_rx,
-            idle_tx,
+            idle_rx: idle_rx.map(PortQueue::wait),
+            idle_tx: idle_tx.map(PortQueue::wait),
         }
     }
 
-    pub fn quiesce(&mut self) -> std::io::Result<Option<(Queue, Queue)>> {
-        let state = mem::replace(&mut self.state, PortState::Inactive);
-        let PortState::Active {
+    /// Undoes a `quiesce` that did not end in time: the port goes on as soon as
+    /// its threads have stopped.
+    pub fn restart_if_stopping(
+        &mut self,
+        mem: GuestMemoryMmap,
+        interrupt: InterruptTransport,
+        control: Arc<ConsoleControl>,
+    ) {
+        match mem::replace(&mut self.state, PortState::Inactive) {
+            PortState::Active {
+                stopping: true,
+                rx_thread,
+                tx_thread,
+                idle_rx,
+                idle_tx,
+                ..
+            } => {
+                let rx = rx_thread
+                    .map(PortQueue::Stopping)
+                    .or(idle_rx.map(PortQueue::Free))
+                    .unwrap();
+                let tx = tx_thread
+                    .map(PortQueue::Stopping)
+                    .or(idle_tx.map(PortQueue::Free))
+                    .unwrap();
+                self.start(mem, rx, tx, interrupt, control);
+            }
+            other => self.state = other,
+        }
+    }
+
+    /// Stops the port and returns its queues, or None if it is inactive. If its
+    /// threads do not stop within `HOLD_LIMIT`, `restart_if_stopping` undoes it.
+    pub fn quiesce(&mut self) -> io::Result<Option<(Queue, Queue)>> {
+        self.tell_to_stop()?;
+        if let PortState::Active {
+            rx_thread,
+            tx_thread,
+            ..
+        } = &self.state
+        {
+            let deadline = Instant::now() + HOLD_LIMIT;
+            for thread in rx_thread.iter().chain(tx_thread) {
+                wait_finished(thread, deadline)?;
+            }
+        }
+        self.join()
+    }
+
+    /// Stops the port, however long its threads take.
+    pub fn shutdown(&mut self) {
+        if let Err(error) = self.tell_to_stop().and_then(|()| self.join()) {
+            log::error!("console shutdown failed: {error}");
+        }
+    }
+
+    fn tell_to_stop(&mut self) -> io::Result<()> {
+        if let PortState::Active {
+            stopping,
             stopfd,
             stop,
             rx_thread,
             tx_thread,
+            ..
+        } = &mut self.state
+        {
+            *stopping = true;
+            stop.store(true, Ordering::Release);
+            stopfd.write(1)?;
+            for thread in rx_thread.iter().chain(tx_thread.iter()) {
+                thread.thread().unpark();
+            }
+        }
+        Ok(())
+    }
+
+    fn join(&mut self) -> io::Result<Option<(Queue, Queue)>> {
+        let PortState::Active {
+            rx_thread,
+            tx_thread,
             idle_rx,
             idle_tx,
-        } = state
+            ..
+        } = mem::replace(&mut self.state, PortState::Inactive)
         else {
             return Ok(None);
         };
-        stop.store(true, Ordering::Release);
-        stopfd.write(1)?;
-        if let Some(thread) = &rx_thread {
-            thread.thread().unpark();
-        }
-        if let Some(thread) = &tx_thread {
-            thread.thread().unpark();
-        }
-        let rx = match rx_thread {
+        let queue = |thread: Option<JoinHandle<Queue>>, idle: Option<Queue>| match thread {
             Some(thread) => thread
                 .join()
-                .map_err(|_| std::io::Error::other("console input worker panicked"))?,
-            None => idle_rx.ok_or_else(|| std::io::Error::other("console input queue missing"))?,
+                .map_err(|_| io::Error::other("a console worker panicked")),
+            None => Ok(idle.unwrap()),
         };
-        let tx = match tx_thread {
-            Some(thread) => thread
-                .join()
-                .map_err(|_| std::io::Error::other("console output worker panicked"))?,
-            None => idle_tx.ok_or_else(|| std::io::Error::other("console output queue missing"))?,
-        };
-        Ok(Some((rx, tx)))
+        Ok(Some((
+            queue(rx_thread, idle_rx)?,
+            queue(tx_thread, idle_tx)?,
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+
+    use utils::eventfd::{EventFd, EFD_NONBLOCK};
+    use vm_memory::{Bytes, GuestAddress, VolatileSlice};
+
+    use super::*;
+    use crate::legacy::DummyIrqChip;
+    use crate::virtio::queue::tests::VirtQueue;
+
+    /// An output whose reader takes nothing until `open` is written.
+    struct BlockedOutput {
+        open: Arc<EventFd>,
+        written: Arc<Mutex<Vec<u8>>>,
     }
 
-    pub fn shutdown(&mut self) {
-        if let Err(error) = self.quiesce() {
-            log::error!("console shutdown failed: {error}");
+    impl PortOutput for BlockedOutput {
+        fn write_volatile(&mut self, buf: &VolatileSlice) -> io::Result<usize> {
+            if self.open.read().is_err() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.open.write(1)?;
+            let mut data = vec![0; buf.len()];
+            buf.copy_to(&mut data[..]);
+            self.written.lock().unwrap().extend(data);
+            Ok(buf.len())
         }
+
+        fn wait_until_writable(&self) {
+            let mut event = libc::pollfd {
+                fd: self.open.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd.
+            unsafe { libc::poll(&mut event, 1, -1) };
+        }
+    }
+
+    #[test]
+    fn a_port_whose_output_is_stuck_fails_its_pause_and_goes_on() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let rx = VirtQueue::new(GuestAddress(0), &mem, 4);
+        let tx = VirtQueue::new(GuestAddress(0x1000), &mem, 4);
+        mem.write_slice(b"line", GuestAddress(0x4000)).unwrap();
+        tx.dtable[0].set(0x4000, 4, 0, 0);
+        tx.avail.ring[0].set(0);
+        tx.avail.idx.set(1);
+        let open = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut port = Port::new(
+            0,
+            PortDescription {
+                name: "".into(),
+                input: None,
+                output: Some(Box::new(BlockedOutput {
+                    open: open.clone(),
+                    written: written.clone(),
+                })),
+                terminal: None,
+            },
+        );
+        let interrupt = InterruptTransport::new(DummyIrqChip::new().into(), "port".into()).unwrap();
+        let control = ConsoleControl::new();
+        port.start(
+            mem.clone(),
+            PortQueue::Free(rx.create_queue()),
+            PortQueue::Free(tx.create_queue()),
+            interrupt.clone(),
+            control.clone(),
+        );
+
+        assert!(port.quiesce().is_err());
+        port.restart_if_stopping(mem.clone(), interrupt, control);
+        open.write(1).unwrap();
+        while tx.used.idx.get() == 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(*written.lock().unwrap(), b"line");
+        assert!(port.quiesce().unwrap().is_some());
     }
 }

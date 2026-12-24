@@ -4,10 +4,9 @@
 // Portions Copyright 2017 The Chromium OS Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the THIRD-PARTY file.
-use crate::virtio::device::stop_worker;
-use crate::virtio::net::Result;
-use crate::virtio::net::{NUM_QUEUES, QUEUE_CONFIG};
+use crate::virtio::net::{Error, Result, NUM_QUEUES, QUEUE_CONFIG};
 use crate::virtio::queue::Error as QueueError;
+use crate::virtio::worker_thread::WorkerThread;
 use crate::virtio::{
     ActivateError, ActivateResult, DeviceQueue, DeviceState, InterruptTransport, QueueConfig,
     VirtioDevice, TYPE_NET,
@@ -21,6 +20,8 @@ use std::cmp;
 use std::io::Write;
 use std::os::fd::RawFd;
 use std::path::PathBuf;
+use std::sync::Arc;
+use utils::eventfd::{EventFd, EFD_NONBLOCK};
 use virtio_bindings::virtio_net::VIRTIO_NET_F_MAC;
 use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 use vm_memory::{ByteValued, GuestMemoryError, GuestMemoryMmap};
@@ -71,10 +72,9 @@ pub enum VirtioNetBackend {
 }
 
 pub struct Net {
-    worker: Option<std::thread::JoinHandle<NetWorker>>,
-    paused_worker: Option<NetWorker>,
+    worker: WorkerThread<NetWorker>,
+    worker_stop: Arc<EventFd>,
     restoring: bool,
-    worker_stop: Option<std::sync::Arc<utils::eventfd::EventFd>>,
     id: String,
     pub cfg_backend: VirtioNetBackend,
 
@@ -106,10 +106,9 @@ impl Net {
         };
 
         Ok(Net {
-            worker: None,
-            paused_worker: None,
+            worker: WorkerThread::None,
+            worker_stop: Arc::new(EventFd::new(EFD_NONBLOCK).map_err(Error::EventFd)?),
             restoring: false,
-            worker_stop: None,
             id,
             cfg_backend,
 
@@ -134,22 +133,14 @@ impl Net {
 
 impl VirtioDevice for Net {
     fn quiesce(&mut self) -> std::io::Result<()> {
-        if let Some(stop) = &self.worker_stop {
-            if let Some(worker) = stop_worker(&mut self.worker, stop)? {
-                self.paused_worker = Some(worker);
-            }
-        }
-        Ok(())
+        self.worker.stop(&self.worker_stop)
     }
 
     fn capture_state(
         &self,
         _directory: &std::path::Path,
     ) -> std::io::Result<crate::virtio::DeviceSnapshot> {
-        self.paused_worker
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("network is not paused"))?
-            .capture_state()
+        self.worker.stopped()?.capture_state()
     }
 
     fn restore_state(
@@ -165,10 +156,7 @@ impl VirtioDevice for Net {
     }
 
     fn resume(&mut self) -> std::io::Result<()> {
-        if let Some(worker) = self.paused_worker.take() {
-            self.worker = Some(worker.run());
-        }
-        Ok(())
+        self.worker.resume(&self.worker_stop)
     }
 
     fn avail_features(&self) -> u64 {
@@ -235,14 +223,14 @@ impl VirtioDevice for Net {
             mem.clone(),
             self.acked_features,
             self.cfg_backend.clone(),
+            self.worker_stop.clone(),
         ) {
             Ok(worker) => {
-                self.worker_stop = Some(worker.stop.clone());
-                if std::mem::take(&mut self.restoring) {
-                    self.paused_worker = Some(worker);
+                self.worker = if std::mem::take(&mut self.restoring) {
+                    WorkerThread::Stopped(worker)
                 } else {
-                    self.worker = Some(worker.run());
-                }
+                    WorkerThread::start(worker)
+                };
                 self.device_state = DeviceState::Activated(mem, interrupt);
                 Ok(())
             }

@@ -3,7 +3,6 @@ use std::os::unix::io::RawFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
-use super::super::device::stop_worker;
 use super::super::Queue as VirtQueue;
 use super::defs;
 use super::defs::uapi;
@@ -21,8 +20,10 @@ use super::TsiFlags;
 use super::VsockError;
 use crossbeam_channel::{unbounded, Sender};
 use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
+use utils::eventfd::{EventFd, EFD_NONBLOCK};
 use vm_memory::GuestMemoryMmap;
 
+use crate::virtio::worker_thread::WorkerThread;
 use crate::virtio::InterruptTransport;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -98,9 +99,8 @@ pub fn push_packet(
 }
 
 pub struct VsockMuxer {
-    worker: Option<std::thread::JoinHandle<MuxerThread>>,
-    paused_worker: Option<MuxerThread>,
-    worker_stop: Option<Arc<utils::eventfd::EventFd>>,
+    worker: WorkerThread<MuxerThread>,
+    worker_stop: Arc<EventFd>,
     cid: u64,
     host_port_map: Option<HashMap<u16, u16>>,
     queue: Option<Arc<Mutex<VirtQueue>>>,
@@ -122,9 +122,8 @@ impl VsockMuxer {
         tsi_flags: TsiFlags,
     ) -> Self {
         VsockMuxer {
-            worker: None,
-            paused_worker: None,
-            worker_stop: None,
+            worker: WorkerThread::None,
+            worker_stop: Arc::new(EventFd::new(EFD_NONBLOCK).expect("vsock stop eventfd")),
             cid,
             host_port_map,
             queue: None,
@@ -169,9 +168,9 @@ impl VsockMuxer {
             interrupt.clone(),
             sender.clone(),
             self.unix_ipc_port_map.clone().unwrap_or_default(),
+            self.worker_stop.clone(),
         );
-        self.worker_stop = Some(thread.stop.clone());
-        self.paused_worker = Some(thread);
+        self.worker = WorkerThread::Stopped(thread);
 
         self.reaper_sender = Some(sender);
         let reaper = ReaperThread::new(receiver, self.proxy_map.clone());
@@ -723,17 +722,10 @@ impl VsockMuxer {
 
 impl VsockMuxer {
     pub(super) fn quiesce(&mut self) -> std::io::Result<()> {
-        if let Some(stop) = &self.worker_stop {
-            if let Some(worker) = stop_worker(&mut self.worker, stop)? {
-                self.paused_worker = Some(worker);
-            }
-        }
-        Ok(())
+        self.worker.stop(&self.worker_stop)
     }
 
-    pub(super) fn resume(&mut self) {
-        if let Some(worker) = self.paused_worker.take() {
-            self.worker = Some(worker.run());
-        }
+    pub(super) fn resume(&mut self) -> std::io::Result<()> {
+        self.worker.resume(&self.worker_stop)
     }
 }

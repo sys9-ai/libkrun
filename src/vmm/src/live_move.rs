@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use devices::virtio::{MmioTransport, TransportSnapshot};
+use devices::virtio::{MmioTransport, TransportSnapshot, VirtioDevice};
 use devices::DeviceType;
 use polly::event_manager::{EventManager, Subscriber};
 use serde::{Deserialize, Serialize};
@@ -419,11 +419,19 @@ impl Vmm {
         Ok(())
     }
 
-    /// Undoes `quiesce`, also one that stopped only some devices.
-    pub fn unquiesce(&mut self) -> io::Result<()> {
-        self.resume_devices()?;
-        self.resume_vcpus()
-            .map_err(|e| io::Error::other(e.to_string()))
+    /// Undoes `quiesce`, also one that stopped only some devices. A VM that
+    /// cannot go on has failed, and ends here instead of standing still for good.
+    pub fn unquiesce(&mut self) {
+        let resumed = self.resume_devices().and_then(|()| {
+            self.resume_vcpus()
+                .map_err(|e| io::Error::other(e.to_string()))
+        });
+        if let Err(error) = resumed {
+            eprintln!("the paused VM cannot go on: {error}");
+            // Without the exit observers, which would wait for its devices.
+            // SAFETY: it only ends this process.
+            unsafe { libc::_exit(crate::FC_EXIT_CODE_GENERIC_ERROR.into()) };
+        }
     }
 
     fn resume_devices(&mut self) -> io::Result<()> {
@@ -663,13 +671,11 @@ impl MoveEndpoint {
                     stream.get_mut().write_all(b"OK\n")?;
                 }
                 (("freeze", ""), false) => {
-                    // Until everything runs again, `resume` has work to do.
-                    *frozen = true;
                     if let Err(error) = vmm.quiesce() {
-                        vmm.unquiesce()?;
-                        *frozen = false;
+                        vmm.unquiesce();
                         return Err(error);
                     }
+                    *frozen = true;
                     self.throttle = None;
                     stream.get_ref().set_read_timeout(None)?;
                     stream.get_mut().write_all(b"OK\n")?;
@@ -680,7 +686,7 @@ impl MoveEndpoint {
                     stream.get_mut().write_all(&state)?;
                 }
                 (("resume", ""), true) => {
-                    vmm.unquiesce()?;
+                    vmm.unquiesce();
                     *frozen = false;
                     stream.get_mut().write_all(b"OK\n")?;
                     return Ok(());
@@ -794,24 +800,11 @@ fn with_device<D: 'static, R>(
     )
 }
 
-/// Waits until host connections reach the guest again, so that whoever is told
-/// that this VM runs can connect at once.
-fn wait_for_vsock_reset(vmm: &Vmm) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !with_device(
-        vmm,
-        devices::virtio::TYPE_VSOCK,
-        "vsock",
-        |vsock: &mut devices::virtio::Vsock| Ok(vsock.guest_handled_reset()),
-    )? {
-        if Instant::now() > deadline {
-            // It runs, and no other host may run it: keep it.
-            eprintln!("the guest has not handled its vsock reset for 10 s");
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    Ok(())
+fn with_vsock<R>(
+    vmm: &Vmm,
+    change: impl FnOnce(&mut devices::virtio::Vsock) -> io::Result<R>,
+) -> io::Result<R> {
+    with_device(vmm, devices::virtio::TYPE_VSOCK, "vsock", change)
 }
 
 /// The target side of a move: a VM that was built paused with empty RAM. Its
@@ -821,9 +814,10 @@ fn wait_for_vsock_reset(vmm: &Vmm) -> io::Result<()> {
 /// - `layout`: where guest RAM is mapped, as JSON.
 /// - `reopen <block id>`: the image file has its final content now.
 /// - `state <length>`: load that many following bytes. Every device has its
-///   state then, and none acts on it yet.
-/// - `run`: let the guest go on here. The socket is gone before the answer, so
-///   a caller that finds none need not repeat it.
+///   state then, and none acts on it yet. Whatever could keep the guest from
+///   going on here fails now, while it still can go on where it was.
+/// - `run`: let the guest go on here. It answers `OK` once the guest takes
+///   connections, and until then an error, so callers repeat it.
 ///
 /// Once the state is loaded this VM may be the only one that can go on, so it
 /// outlives any caller: whoever connects next can say `run`.
@@ -831,8 +825,15 @@ pub struct MoveInEndpoint {
     listener: UnixListener,
     socket: std::path::PathBuf,
     vmm: Arc<Mutex<Vmm>>,
-    /// A VM whose state did not arrive whole never runs.
-    loaded: bool,
+    phase: Phase,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Phase {
+    /// Also after a state that did not arrive whole: such a VM never runs.
+    Empty,
+    Loaded,
+    Running,
 }
 
 impl MoveInEndpoint {
@@ -841,21 +842,21 @@ impl MoveInEndpoint {
             listener: crate::private_socket::bind_listener(path)?,
             socket: path.to_owned(),
             vmm,
-            loaded: false,
+            phase: Phase::Empty,
         })
     }
 
-    /// Serves one connection. Returns whether the guest runs.
-    fn serve(&mut self, stream: UnixStream) -> io::Result<bool> {
+    fn serve(&mut self, stream: UnixStream) -> io::Result<()> {
         let mut stream = commands(stream, Some(MOVER_LIMIT))?;
         let Some(command) = read_command(&mut stream)? else {
-            return Ok(false);
+            return Ok(());
         };
         let mut vmm = self.vmm.lock().unwrap();
-        match command.split_once(' ').unwrap_or((&command, "")) {
-            ("layout", "") => writeln!(stream.get_mut(), "{}", vmm.layout())?,
+        let command = command.split_once(' ').unwrap_or((&command, ""));
+        match (command, self.phase) {
+            (("layout", ""), _) => writeln!(stream.get_mut(), "{}", vmm.layout())?,
             #[cfg(feature = "blk")]
-            ("reopen", id) if !self.loaded => {
+            (("reopen", id), Phase::Empty) => {
                 with_device(
                     &vmm,
                     devices::virtio::TYPE_BLOCK,
@@ -864,7 +865,7 @@ impl MoveInEndpoint {
                 )?;
                 stream.get_mut().write_all(b"OK\n")?;
             }
-            ("state", length) if !self.loaded => {
+            (("state", length), Phase::Empty) => {
                 let length: usize = length.parse().map_err(io::Error::other)?;
                 if length > MAX_STATE_BYTES {
                     return Err(io::Error::other("machine state exceeds size limit"));
@@ -872,20 +873,28 @@ impl MoveInEndpoint {
                 let mut state = vec![0; length];
                 stream.read_exact(&mut state)?;
                 vmm.restore_machine_state(&state, &self.socket.with_extension("scratch"))?;
-                self.loaded = true;
+                with_vsock(&vmm, |vsock| {
+                    if vsock.is_activated() {
+                        return Ok(());
+                    }
+                    Err(io::Error::other("the guest does not use its vsock yet"))
+                })?;
+                self.phase = Phase::Loaded;
                 stream.get_mut().write_all(b"OK\n")?;
             }
-            ("run", "") if self.loaded => {
-                vmm.unquiesce()?;
-                wait_for_vsock_reset(&vmm)?;
-                std::fs::remove_file(&self.socket)?;
-                // It runs, whether or not the caller is still there to hear it.
-                let _ = stream.get_mut().write_all(b"OK\n");
-                return Ok(true);
+            (("run", ""), Phase::Loaded | Phase::Running) => {
+                if self.phase == Phase::Loaded {
+                    vmm.unquiesce();
+                    self.phase = Phase::Running;
+                }
+                if !with_vsock(&vmm, |vsock| Ok(vsock.guest_handled_reset()))? {
+                    return Err(io::Error::other("the guest does not take connections yet"));
+                }
+                stream.get_mut().write_all(b"OK\n")?;
             }
             _ => return Err(io::Error::other(format!("unexpected command {command:?}"))),
         }
-        Ok(false)
+        Ok(())
     }
 }
 
@@ -897,7 +906,7 @@ impl Subscriber for MoveInEndpoint {
         )]
     }
 
-    fn process(&mut self, _: &EpollEvent, events: &mut EventManager) {
+    fn process(&mut self, _: &EpollEvent, _: &mut EventManager) {
         let stream = match self.listener.accept() {
             Ok((stream, _)) => stream,
             Err(error) => {
@@ -908,14 +917,8 @@ impl Subscriber for MoveInEndpoint {
             }
         };
         let reply = stream.try_clone();
-        match self.serve(stream) {
-            Ok(false) => (),
-            Ok(true) => {
-                if let Err(error) = events.unregister(self.listener.as_raw_fd()) {
-                    error!("move socket stays registered: {error:?}");
-                }
-            }
-            Err(error) => report(reply, &error),
+        if let Err(error) = self.serve(stream) {
+            report(reply, &error);
         }
     }
 }

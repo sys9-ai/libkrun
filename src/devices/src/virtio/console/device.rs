@@ -16,7 +16,7 @@ use crate::virtio::console::console_control::{
     ConsoleControl, VirtioConsoleControl, VirtioConsoleResize,
 };
 use crate::virtio::console::defs::QUEUE_SIZE;
-use crate::virtio::console::port::Port;
+use crate::virtio::console::port::{Port, PortQueue};
 use crate::virtio::console::port_queue_mapping::{
     num_queues, port_id_to_queue_idx, QueueDirection,
 };
@@ -277,8 +277,8 @@ impl Console {
 
             self.ports[port_id].start(
                 mem.clone(),
-                rx_queue,
-                tx_queue,
+                PortQueue::Free(rx_queue),
+                PortQueue::Free(tx_queue),
                 interrupt.clone(),
                 self.control.clone(),
             );
@@ -375,7 +375,16 @@ impl VirtioDevice for Console {
                 .take()
                 .ok_or_else(|| std::io::Error::other("console tx queue missing"))?
                 .queue;
-            self.ports[id].start(mem.clone(), rx, tx, interrupt.clone(), self.control.clone());
+            self.ports[id].start(
+                mem.clone(),
+                PortQueue::Free(rx),
+                PortQueue::Free(tx),
+                interrupt.clone(),
+                self.control.clone(),
+            );
+        }
+        for port in &mut self.ports {
+            port.restart_if_stopping(mem.clone(), interrupt.clone(), self.control.clone());
         }
         self.control.notify()
     }
