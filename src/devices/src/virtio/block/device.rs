@@ -18,7 +18,7 @@ use std::os::{fd::AsRawFd, linux::fs::MetadataExt};
 use std::path::PathBuf;
 use std::result;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::thread::JoinHandle;
+use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 use imago::null::Null;
@@ -27,7 +27,6 @@ use imago::{
     PermissiveImplicitOpenGate, Storage, StorageOpenOptions, SyncFormatAccess,
 };
 use log::{error, warn};
-use utils::eventfd::{EventFd, EFD_NONBLOCK};
 use virtio_bindings::{
     virtio_blk::*, virtio_config::VIRTIO_F_VERSION_1, virtio_ring::VIRTIO_RING_F_EVENT_IDX,
 };
@@ -39,11 +38,14 @@ use super::{
     Error, NUM_QUEUES, QUEUE_CONFIG, SECTOR_SHIFT, SECTOR_SIZE,
 };
 
-use crate::virtio::device::{stop_worker, STOP_LIMIT};
 use crate::virtio::{
     block::{ImageType, SyncMode},
     ActivateError, InterruptTransport,
 };
+
+/// How long a pause waits for storage that is slow to answer, because the whole
+/// VM stands still meanwhile.
+const HOLD_LIMIT: Duration = Duration::from_secs(2);
 
 /// Configuration options for disk caching.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -386,10 +388,9 @@ pub struct Block {
     opened: Option<OpenedImage>,
     /// No disk is bound yet (see [`Block::new_slot`]).
     is_empty_slot: bool,
-    worker_thread: Option<JoinHandle<BlockWorker>>,
-    paused_worker: Option<BlockWorker>,
-    worker_stopping: bool,
-    worker_stopfd: EventFd,
+    worker: Option<BlockWorker>,
+    /// The device goes on from another host's state, once resumed.
+    restoring: bool,
 
     // Virtio fields.
     pub(crate) avail_features: u64,
@@ -601,10 +602,8 @@ impl Block {
             avail_features,
             acked_features: 0u64,
             device_state: DeviceState::Inactive,
-            worker_thread: None,
-            paused_worker: None,
-            worker_stopping: false,
-            worker_stopfd: EventFd::new(EFD_NONBLOCK)?,
+            worker: None,
+            restoring: false,
         })
     }
 
@@ -691,8 +690,8 @@ impl Block {
         self.disk_image_id = disk.image_id.clone();
         self.raw_block = Some(raw_block);
         self.is_empty_slot = false;
-        match &mut self.paused_worker {
-            Some(worker) => worker.disk = disk,
+        match &self.worker {
+            Some(worker) => worker.replace_disk(disk),
             None => self.disk = Some(disk),
         }
         self.resume()?;
@@ -717,13 +716,8 @@ impl Block {
 
 impl VirtioDevice for Block {
     fn quiesce(&mut self) -> io::Result<()> {
-        if let Some(worker) = stop_worker(
-            &mut self.worker_thread,
-            &mut self.worker_stopping,
-            &self.worker_stopfd,
-            Some(STOP_LIMIT),
-        )? {
-            self.paused_worker = Some(worker);
+        if let Some(worker) = &self.worker {
+            worker.hold(HOLD_LIMIT)?;
         }
         let disk = self
             .disk_image
@@ -740,13 +734,13 @@ impl VirtioDevice for Block {
         _directory: &std::path::Path,
     ) -> io::Result<crate::virtio::DeviceSnapshot> {
         let worker = self
-            .paused_worker
+            .worker
             .as_ref()
-            .ok_or_else(|| io::Error::other("block worker is not paused"))?;
+            .ok_or_else(|| io::Error::other("the block device is inactive"))?;
         let mut payload = self.config.as_slice().to_vec();
         payload.extend_from_slice(&self.disk_image_id);
         Ok(crate::virtio::DeviceSnapshot {
-            queues: vec![worker.device_queue.queue.capture_state()],
+            queues: vec![worker.capture_queue()?],
             payload,
         })
     }
@@ -762,23 +756,13 @@ impl VirtioDevice for Block {
         if let Some(disk) = &mut self.disk {
             disk.image_id = self.disk_image_id.clone();
         }
+        self.restoring = true;
         Ok(())
     }
 
     fn resume(&mut self) -> io::Result<()> {
-        if self.worker_stopping {
-            self.paused_worker = stop_worker(
-                &mut self.worker_thread,
-                &mut self.worker_stopping,
-                &self.worker_stopfd,
-                None,
-            )?;
-        }
-        if let Some(worker) = self.paused_worker.take() {
-            self.worker_thread = Some(worker.run()?);
-        }
-        if self.is_activated() && self.worker_thread.is_none() {
-            return Err(io::Error::other("the block worker did not start again"));
+        if let Some(worker) = &self.worker {
+            worker.release();
         }
         Ok(())
     }
@@ -835,8 +819,8 @@ impl VirtioDevice for Block {
         interrupt: InterruptTransport,
         queues: Vec<DeviceQueue>,
     ) -> ActivateResult {
-        if self.worker_thread.is_some() {
-            panic!("virtio_blk: worker thread already exists");
+        if self.worker.is_some() {
+            panic!("virtio_blk: worker already exists");
         }
 
         let [blk_q]: [_; NUM_QUEUES] = queues.try_into().map_err(|_| {
@@ -856,14 +840,9 @@ impl VirtioDevice for Block {
             .map_err(|_| ActivateError::BadActivate)?,
         };
 
-        let worker = BlockWorker::new(
-            blk_q,
-            interrupt.clone(),
-            mem.clone(),
-            disk,
-            self.worker_stopfd.try_clone().unwrap(),
-        );
-        self.worker_thread = Some(worker.run().map_err(|e| {
+        let held = std::mem::take(&mut self.restoring);
+        let worker = BlockWorker::start(blk_q, interrupt.clone(), mem.clone(), disk, held);
+        self.worker = Some(worker.map_err(|e| {
             error!("Cannot start the virtio-blk worker: {e}");
             ActivateError::BadActivate
         })?);
@@ -873,9 +852,8 @@ impl VirtioDevice for Block {
     }
 
     fn reset(&mut self) -> bool {
-        if let Some(worker) = self.worker_thread.take() {
-            let _ = self.worker_stopfd.write(1);
-            if let Err(e) = worker.join() {
+        if let Some(worker) = self.worker.take() {
+            if let Err(e) = worker.stop() {
                 error!("error waiting for worker thread: {e:?}");
             }
         }
@@ -1001,6 +979,7 @@ mod slot_tests {
     use std::os::unix::fs::FileExt;
     use std::process::Command;
     use std::time::{Duration, Instant};
+    use utils::eventfd::EventFd;
     use utils::tempfile::TempFile;
     use vm_memory::{Bytes, GuestAddress};
 
@@ -1167,40 +1146,5 @@ mod slot_tests {
         slot.reset();
         drop(slot);
         disk.open(true).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod stop_tests {
-    use super::*;
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    /// A worker that serves a request until `answered`, then stops if told to.
-    fn busy_worker(stop_fd: &EventFd) -> (JoinHandle<&'static str>, mpsc::Sender<()>) {
-        let stop_fd = stop_fd.try_clone().unwrap();
-        let (answered, answer) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            answer.recv().unwrap();
-            stop_fd.read().unwrap();
-            "stopped"
-        });
-        (worker, answered)
-    }
-
-    #[test]
-    fn a_worker_that_waits_for_storage_stops_after_its_answer() {
-        let stop_fd = EventFd::new(0).unwrap();
-        let (worker, answered) = busy_worker(&stop_fd);
-        let (mut worker, mut stopping) = (Some(worker), false);
-        let limit = Some(Duration::from_millis(20));
-
-        assert!(stop_worker(&mut worker, &mut stopping, &stop_fd, limit).is_err());
-        assert!(worker.is_some() && stopping);
-
-        answered.send(()).unwrap();
-        let stopped = stop_worker(&mut worker, &mut stopping, &stop_fd, None).unwrap();
-        assert_eq!(stopped, Some("stopped"));
-        assert!(worker.is_none() && !stopping);
     }
 }

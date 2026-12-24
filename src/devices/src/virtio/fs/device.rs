@@ -21,7 +21,7 @@ use super::worker::FsWorker;
 use super::ExportTable;
 use super::{defs, defs::uapi};
 #[cfg(target_os = "linux")]
-use crate::virtio::device::{stop_worker, STOP_LIMIT};
+use crate::virtio::device::stop_worker;
 use crate::virtio::InterruptTransport;
 
 #[derive(Copy, Clone)]
@@ -61,8 +61,6 @@ pub struct Fs {
     worker_thread: Option<JoinHandle<FsWorker>>,
     paused_worker: Option<FsWorker>,
     restore_payload: Option<(Vec<u8>, std::path::PathBuf)>,
-    #[cfg(target_os = "linux")]
-    worker_stopping: bool,
     worker_stopfd: EventFd,
     exit_code: Arc<AtomicI32>,
     #[cfg(target_os = "macos")]
@@ -125,8 +123,6 @@ impl Fs {
             vcpus,
             worker_thread: None,
             paused_worker: None,
-            #[cfg(target_os = "linux")]
-            worker_stopping: false,
             restore_payload: None,
             worker_stopfd: EventFd::new(EFD_NONBLOCK).map_err(FsError::EventFd)?,
             exit_code,
@@ -161,12 +157,7 @@ impl Fs {
 impl VirtioDevice for Fs {
     #[cfg(target_os = "linux")]
     fn quiesce(&mut self) -> std::io::Result<()> {
-        if let Some(worker) = stop_worker(
-            &mut self.worker_thread,
-            &mut self.worker_stopping,
-            &self.worker_stopfd,
-            Some(STOP_LIMIT),
-        )? {
+        if let Some(worker) = stop_worker(&mut self.worker_thread, &self.worker_stopfd)? {
             self.paused_worker = Some(worker);
         }
         Ok(())
@@ -195,14 +186,6 @@ impl VirtioDevice for Fs {
 
     #[cfg(target_os = "linux")]
     fn resume(&mut self) -> std::io::Result<()> {
-        if self.worker_stopping {
-            self.paused_worker = stop_worker(
-                &mut self.worker_thread,
-                &mut self.worker_stopping,
-                &self.worker_stopfd,
-                None,
-            )?;
-        }
         if let Some(worker) = self.paused_worker.take() {
             self.worker_thread = Some(worker.run());
         }
@@ -297,6 +280,9 @@ impl VirtioDevice for Fs {
                 error!("virtio_fs: checkpoint restore failed: {e}");
                 ActivateError::BadActivate
             })?;
+            self.paused_worker = Some(worker);
+            self.device_state = DeviceState::Activated(mem, interrupt);
+            return Ok(());
         }
         self.worker_thread = Some(worker.run());
 

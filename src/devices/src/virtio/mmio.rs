@@ -1124,6 +1124,7 @@ impl MmioTransport {
         })
     }
 
+    /// Loads the state into an inactive device, which then waits for `resume`.
     pub fn restore_state(
         &mut self,
         state: TransportSnapshot,
@@ -1172,11 +1173,6 @@ impl MmioTransport {
                 .map_err(|e| io::Error::other(format!("checkpoint device activation: {e:?}")))?;
             drop(device);
             self.queues = None;
-            // Eventfd counters are host resources. Notify every restored queue so
-            // a guest notification captured before delivery cannot be lost.
-            for event in &self.queue_evts {
-                event.write(1)?;
-            }
             if state.interrupt_status != 0 {
                 self.interrupt.event().write(1)?;
             }
@@ -1191,6 +1187,11 @@ impl MmioTransport {
         let mut device = self.locked_device();
         if device.is_activated() {
             device.resume()?;
+            // Eventfd counters stay with their host, so a notification that the
+            // guest sent just before a pause may not have been seen.
+            for event in &self.queue_evts {
+                event.write(1)?;
+            }
         }
         Ok(())
     }

@@ -8,7 +8,6 @@
 use std::io;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 
 use super::{ActivateResult, InterruptTransport, Queue};
 use crate::virtio::AsAny;
@@ -86,35 +85,18 @@ pub struct DeviceSnapshot {
     pub payload: Vec<u8>,
 }
 
-/// How long a device may take to stop. A request that waits for slow storage
-/// cannot be taken back, and must not keep the whole VM paused meanwhile.
-pub(super) const STOP_LIMIT: Duration = Duration::from_secs(2);
-
-/// Stops a device's worker and returns it, or None if there is none. At the
-/// limit it fails and leaves the worker `stopping`; another call then waits on.
+/// Ends a device's worker, whose requests take no longer than this host's own
+/// files and sockets, and returns it. None if no worker runs.
 pub(super) fn stop_worker<T>(
     worker: &mut Option<JoinHandle<T>>,
-    stopping: &mut bool,
     stop_fd: &EventFd,
-    limit: Option<Duration>,
 ) -> io::Result<Option<T>> {
-    let Some(thread) = worker.as_ref() else {
+    let Some(thread) = worker.take() else {
         return Ok(None);
     };
-    if !*stopping {
-        stop_fd.write(1)?;
-        *stopping = true;
-    }
-    let started = Instant::now();
-    while limit.is_some() && !thread.is_finished() {
-        if limit.is_some_and(|limit| started.elapsed() >= limit) {
-            return Err(io::Error::other("a device still waits for its storage"));
-        }
-        std::thread::sleep(Duration::from_micros(100));
-    }
-    *stopping = false;
-    let stopped = worker.take().unwrap().join();
-    stopped
+    stop_fd.write(1)?;
+    thread
+        .join()
         .map(Some)
         .map_err(|_| io::Error::other("device worker panicked"))
 }
@@ -136,6 +118,8 @@ pub trait VirtioDevice: AsAny + Send {
     }
 
     /// Prepare backend state before the transport activates restored queues.
+    /// The device then activates as if `quiesce` had stopped it: until
+    /// `resume` it neither touches guest memory nor acts on this host.
     fn restore_state(
         &mut self,
         _payload: &[u8],
@@ -146,8 +130,7 @@ pub trait VirtioDevice: AsAny + Send {
         ))
     }
 
-    /// Undo `quiesce`. It may have to wait for a request that kept the device
-    /// from stopping in time.
+    /// Undo `quiesce`, or start a restored device.
     fn resume(&mut self) -> std::io::Result<()> {
         Err(std::io::Error::other(
             "device checkpoint resume is unsupported",

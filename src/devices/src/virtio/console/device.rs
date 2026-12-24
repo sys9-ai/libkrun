@@ -356,7 +356,8 @@ impl VirtioDevice for Console {
             return Err(std::io::Error::other("duplicate console port"));
         }
         self.paused_ports = ports;
-        self.control.restore_state(messages)
+        self.control.restore_state(messages);
+        Ok(())
     }
 
     fn resume(&mut self) -> std::io::Result<()> {
@@ -376,7 +377,7 @@ impl VirtioDevice for Console {
                 .queue;
             self.ports[id].start(mem.clone(), rx, tx, interrupt.clone(), self.control.clone());
         }
-        Ok(())
+        self.control.notify()
     }
 
     fn avail_features(&self) -> u64 {
@@ -439,10 +440,6 @@ impl VirtioDevice for Console {
         self.queue_events = queues.iter().map(|dq| dq.event.clone()).collect();
         self.queues = queues.into_iter().map(Some).collect();
         self.device_state = DeviceState::Activated(mem, interrupt);
-        self.resume().map_err(|error| {
-            error!("console checkpoint restore: {error}");
-            ActivateError::BadActivate
-        })?;
         Ok(())
     }
 

@@ -71,8 +71,12 @@ impl ConsoleControl {
             .collect()
     }
 
-    pub(super) fn restore_state(&self, messages: Vec<Vec<u8>>) -> std::io::Result<()> {
+    pub(super) fn restore_state(&self, messages: Vec<Vec<u8>>) {
         *self.queue.lock().unwrap() = messages.into_iter().map(Payload::Bytes).collect();
+    }
+
+    /// Has the waiting messages sent.
+    pub(super) fn notify(&self) -> std::io::Result<()> {
         self.queue_evt.write(1)
     }
 

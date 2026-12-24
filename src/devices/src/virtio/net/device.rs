@@ -4,6 +4,7 @@
 // Portions Copyright 2017 The Chromium OS Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the THIRD-PARTY file.
+use crate::virtio::device::stop_worker;
 use crate::virtio::net::Result;
 use crate::virtio::net::{NUM_QUEUES, QUEUE_CONFIG};
 use crate::virtio::queue::Error as QueueError;
@@ -72,6 +73,7 @@ pub enum VirtioNetBackend {
 pub struct Net {
     worker: Option<std::thread::JoinHandle<NetWorker>>,
     paused_worker: Option<NetWorker>,
+    restoring: bool,
     worker_stop: Option<std::sync::Arc<utils::eventfd::EventFd>>,
     id: String,
     pub cfg_backend: VirtioNetBackend,
@@ -106,6 +108,7 @@ impl Net {
         Ok(Net {
             worker: None,
             paused_worker: None,
+            restoring: false,
             worker_stop: None,
             id,
             cfg_backend,
@@ -131,16 +134,10 @@ impl Net {
 
 impl VirtioDevice for Net {
     fn quiesce(&mut self) -> std::io::Result<()> {
-        if let Some(worker) = self.worker.take() {
-            self.worker_stop
-                .as_ref()
-                .ok_or_else(|| std::io::Error::other("missing network stop event"))?
-                .write(1)?;
-            self.paused_worker = Some(
-                worker
-                    .join()
-                    .map_err(|_| std::io::Error::other("network worker panicked"))?,
-            );
+        if let Some(stop) = &self.worker_stop {
+            if let Some(worker) = stop_worker(&mut self.worker, stop)? {
+                self.paused_worker = Some(worker);
+            }
         }
         Ok(())
     }
@@ -163,6 +160,7 @@ impl VirtioDevice for Net {
         if !payload.is_empty() {
             return Err(std::io::Error::other("invalid network checkpoint"));
         }
+        self.restoring = true;
         Ok(())
     }
 
@@ -240,7 +238,11 @@ impl VirtioDevice for Net {
         ) {
             Ok(worker) => {
                 self.worker_stop = Some(worker.stop.clone());
-                self.worker = Some(worker.run());
+                if std::mem::take(&mut self.restoring) {
+                    self.paused_worker = Some(worker);
+                } else {
+                    self.worker = Some(worker.run());
+                }
                 self.device_state = DeviceState::Activated(mem, interrupt);
                 Ok(())
             }

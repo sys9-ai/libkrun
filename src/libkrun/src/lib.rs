@@ -2696,7 +2696,7 @@ pub unsafe extern "C" fn krun_set_move_socket(ctx_id: u32, path: *const c_char) 
 }
 
 /// Build this VM paused and receive another VM's execution through this Unix
-/// socket (see `vmm::live_move::receive`) instead of booting a guest.
+/// socket (see `vmm::live_move::MoveInEndpoint`) instead of booting a guest.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[allow(clippy::missing_safety_doc)]
 #[no_mangle]
@@ -2961,8 +2961,15 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if let Some(path) = &ctx_cfg.vmr.move_in_socket {
-        if let Err(error) = vmm::live_move::receive(path, &_vmm) {
-            error!("Receive a moved VM: {error}");
+        let endpoint = match vmm::live_move::MoveInEndpoint::bind(path, _vmm.clone()) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                error!("Move-in socket: {error}");
+                return -libc::EINVAL;
+            }
+        };
+        if let Err(error) = event_manager.add_subscriber(Arc::new(Mutex::new(endpoint))) {
+            error!("Move-in socket event registration: {error:?}");
             return -libc::EINVAL;
         }
     }

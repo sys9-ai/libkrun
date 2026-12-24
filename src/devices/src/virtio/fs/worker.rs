@@ -632,11 +632,8 @@ impl FsWorker {
                 server.options.load(Ordering::Relaxed),
             ),
         };
-        let payload = bincode::serde::encode_to_vec(
-            (state, options, matches!(self.server, FsServer::ReadOnly(_))),
-            bincode::config::standard(),
-        )
-        .map_err(io::Error::other)?;
+        let payload = bincode::serde::encode_to_vec((state, options), bincode::config::standard())
+            .map_err(io::Error::other)?;
         Ok(crate::virtio::DeviceSnapshot {
             queues: self
                 .queues
@@ -650,16 +647,14 @@ impl FsWorker {
     pub fn restore_state(&mut self, payload: &[u8], directory: &std::path::Path) -> io::Result<()> {
         use super::passthrough::live_move::FilesystemState;
         use std::sync::atomic::Ordering;
-        let ((state, options, read_only), consumed): ((FilesystemState, u64, bool), usize) =
+        let ((state, options), consumed): ((FilesystemState, u64), usize) =
             bincode::serde::decode_from_slice(
                 payload,
                 bincode::config::standard().with_limit::<67108864>(),
             )
             .map_err(io::Error::other)?;
-        if consumed != payload.len() || read_only != matches!(self.server, FsServer::ReadOnly(_)) {
-            return Err(io::Error::other(
-                "filesystem checkpoint access mode or payload differs",
-            ));
+        if consumed != payload.len() {
+            return Err(io::Error::other("trailing filesystem checkpoint bytes"));
         }
         match &self.server {
             FsServer::ReadWrite(server) => {

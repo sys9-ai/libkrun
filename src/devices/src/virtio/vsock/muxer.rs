@@ -3,6 +3,7 @@ use std::os::unix::io::RawFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
+use super::super::device::stop_worker;
 use super::super::Queue as VirtQueue;
 use super::defs;
 use super::defs::uapi;
@@ -138,6 +139,7 @@ impl VsockMuxer {
         }
     }
 
+    /// Prepares the muxer; `resume` starts it.
     pub(crate) fn activate(
         &mut self,
         mem: GuestMemoryMmap,
@@ -169,7 +171,7 @@ impl VsockMuxer {
             self.unix_ipc_port_map.clone().unwrap_or_default(),
         );
         self.worker_stop = Some(thread.stop.clone());
-        self.worker = Some(thread.run());
+        self.paused_worker = Some(thread);
 
         self.reaper_sender = Some(sender);
         let reaper = ReaperThread::new(receiver, self.proxy_map.clone());
@@ -721,16 +723,10 @@ impl VsockMuxer {
 
 impl VsockMuxer {
     pub(super) fn quiesce(&mut self) -> std::io::Result<()> {
-        if let Some(worker) = self.worker.take() {
-            self.worker_stop
-                .as_ref()
-                .ok_or_else(|| std::io::Error::other("missing vsock stop event"))?
-                .write(1)?;
-            self.paused_worker = Some(
-                worker
-                    .join()
-                    .map_err(|_| std::io::Error::other("vsock worker panicked"))?,
-            );
+        if let Some(stop) = &self.worker_stop {
+            if let Some(worker) = stop_worker(&mut self.worker, stop)? {
+                self.paused_worker = Some(worker);
+            }
         }
         Ok(())
     }

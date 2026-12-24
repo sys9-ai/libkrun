@@ -2,8 +2,8 @@
 //! Moving a running VM to a VMM on another host.
 //!
 //! A mover process on each host drives its VMM over a private Unix socket: the
-//! source through [`MoveEndpoint`], the target through [`receive`]. The VMM
-//! hands over everything except guest RAM, which the movers copy themselves,
+//! source through [`MoveEndpoint`], the target through [`MoveInEndpoint`]. The
+//! VMM hands over everything except guest RAM, which the movers copy themselves,
 //! and the disks' content, whose owner decides which host may go on.
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -28,6 +28,9 @@ const MAX_STATE_BYTES: usize = 128 * 1024 * 1024;
 /// A vCPU answers between two exits from the guest, so one that takes longer is
 /// stuck in host code.
 const VCPU_DEADLINE: Duration = Duration::from_secs(1);
+/// A mover sends each command whole. The event-manager thread must not wait
+/// longer for one that hangs, because the guest's devices wait with it.
+const MOVER_LIMIT: Duration = Duration::from_secs(10);
 
 /// Whether the vCPUs run, and which request their next answers belong to.
 pub(crate) struct ExecutionControl {
@@ -639,8 +642,9 @@ impl MoveEndpoint {
 
     /// Serves one connection. `frozen` carries over to the next one.
     fn serve(&mut self, stream: UnixStream, frozen: &mut bool) -> io::Result<()> {
-        stream.set_nonblocking(false)?;
-        let mut stream = BufReader::new(stream);
+        // A frozen guest waits for its mover anyway, however long that copies.
+        let limit = (!*frozen).then_some(MOVER_LIMIT);
+        let mut stream = commands(stream, limit)?;
         while let Some(command) = read_command(&mut stream)? {
             let mut vmm = self.vmm.lock().unwrap();
             let command = command.split_once(' ').unwrap_or((&command, ""));
@@ -662,15 +666,12 @@ impl MoveEndpoint {
                     // Until everything runs again, `resume` has work to do.
                     *frozen = true;
                     if let Err(error) = vmm.quiesce() {
-                        // The guest goes on at once. A device that did not stop
-                        // in time follows when its storage has answered.
-                        vmm.resume_vcpus()
-                            .map_err(|e| io::Error::other(e.to_string()))?;
-                        vmm.resume_devices()?;
+                        vmm.unquiesce()?;
                         *frozen = false;
                         return Err(error);
                     }
                     self.throttle = None;
+                    stream.get_ref().set_read_timeout(None)?;
                     stream.get_mut().write_all(b"OK\n")?;
                 }
                 (("state", ""), true) => {
@@ -713,11 +714,7 @@ impl Subscriber for MoveEndpoint {
                 Ok((stream, _)) => {
                     let reply = stream.try_clone();
                     if let Err(error) = self.serve(stream, &mut frozen) {
-                        let message = error.to_string().replace(['\n', '\r'], " ");
-                        error!("move command failed: {message}");
-                        if let Ok(mut reply) = reply {
-                            let _ = writeln!(reply, "ERROR {message}");
-                        }
+                        report(reply, &error);
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -732,6 +729,22 @@ impl Subscriber for MoveEndpoint {
             }
         }
     }
+}
+
+fn report(reply: io::Result<UnixStream>, error: &io::Error) {
+    let message = error.to_string().replace(['\n', '\r'], " ");
+    error!("move command failed: {message}");
+    if let Ok(mut reply) = reply {
+        let _ = writeln!(reply, "ERROR {message}");
+    }
+}
+
+/// Reads a mover's commands from its connection, each within `limit`.
+fn commands(stream: UnixStream, limit: Option<Duration>) -> io::Result<BufReader<UnixStream>> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(limit)?;
+    stream.set_write_timeout(Some(MOVER_LIMIT))?;
+    Ok(BufReader::new(stream))
 }
 
 /// Receives one descriptor sent with a single byte.
@@ -781,15 +794,6 @@ fn with_device<D: 'static, R>(
     )
 }
 
-#[cfg(feature = "blk")]
-fn change_block(
-    vmm: &Vmm,
-    id: &str,
-    change: impl FnOnce(&mut devices::virtio::Block) -> io::Result<()>,
-) -> io::Result<()> {
-    with_device(vmm, devices::virtio::TYPE_BLOCK, id, change)
-}
-
 /// Waits until host connections reach the guest again, so that whoever is told
 /// that this VM runs can connect at once.
 fn wait_for_vsock_reset(vmm: &Vmm) -> io::Result<()> {
@@ -810,86 +814,108 @@ fn wait_for_vsock_reset(vmm: &Vmm) -> io::Result<()> {
     Ok(())
 }
 
-/// The target side of a move: a VM that was built paused with empty RAM.
-/// It accepts one connection at a time on `socket`, sends its `layout` line,
-/// then obeys:
+/// The target side of a move: a VM that was built paused with empty RAM. Its
+/// disks are bound to empty slots (see [`crate::disk_slot`]), and the caller
+/// writes its RAM from outside. A connection carries one command:
 ///
-/// - `bind <block id>`: after `OK`, receive a block device's descriptor for an
-///   empty slot. The disk reaches this host only once the source is paused.
+/// - `layout`: where guest RAM is mapped, as JSON.
 /// - `reopen <block id>`: the image file has its final content now.
-/// - `state <length>`: restore that many following bytes.
-/// - `run`: resume the vCPUs; returns.
+/// - `state <length>`: load that many following bytes. Every device has its
+///   state then, and none acts on it yet.
+/// - `run`: let the guest go on here. The socket is gone before the answer, so
+///   a caller that finds none need not repeat it.
 ///
-/// The caller writes guest RAM from outside before `run`. Once the state is
-/// restored this VM may be the only one that can go on, so it outlives any
-/// caller: whoever connects next can say `run`. The socket disappears when the
-/// VM runs.
-pub fn receive(socket: &Path, vmm: &Arc<Mutex<Vmm>>) -> io::Result<()> {
-    let listener = crate::private_socket::bind_listener(socket)?;
-    listener.set_nonblocking(false)?;
-    // A VM whose state failed to arrive whole is never restored, so never runs.
-    let mut restored = false;
-    loop {
-        let (stream, _) = listener.accept()?;
-        let mut reply = stream.try_clone()?;
-        match receive_commands(BufReader::new(stream), socket, vmm, &mut restored) {
-            Ok(true) => return std::fs::remove_file(socket),
-            Ok(false) => (),
-            Err(error) => {
-                let message = error.to_string().replace(['\n', '\r'], " ");
-                error!("move command failed: {message}");
-                let _ = writeln!(reply, "ERROR {message}");
-            }
-        }
-    }
+/// Once the state is loaded this VM may be the only one that can go on, so it
+/// outlives any caller: whoever connects next can say `run`.
+pub struct MoveInEndpoint {
+    listener: UnixListener,
+    socket: std::path::PathBuf,
+    vmm: Arc<Mutex<Vmm>>,
+    /// A VM whose state did not arrive whole never runs.
+    loaded: bool,
 }
 
-/// Serves one connection. Returns whether the VM runs.
-fn receive_commands(
-    mut stream: BufReader<UnixStream>,
-    socket: &Path,
-    vmm: &Arc<Mutex<Vmm>>,
-    restored: &mut bool,
-) -> io::Result<bool> {
-    writeln!(stream.get_mut(), "{}", vmm.lock().unwrap().layout())?;
-    while let Some(command) = read_command(&mut stream)? {
-        let mut vmm = vmm.lock().unwrap();
+impl MoveInEndpoint {
+    pub fn bind(path: &Path, vmm: Arc<Mutex<Vmm>>) -> io::Result<Self> {
+        Ok(Self {
+            listener: crate::private_socket::bind_listener(path)?,
+            socket: path.to_owned(),
+            vmm,
+            loaded: false,
+        })
+    }
+
+    /// Serves one connection. Returns whether the guest runs.
+    fn serve(&mut self, stream: UnixStream) -> io::Result<bool> {
+        let mut stream = commands(stream, Some(MOVER_LIMIT))?;
+        let Some(command) = read_command(&mut stream)? else {
+            return Ok(false);
+        };
+        let mut vmm = self.vmm.lock().unwrap();
         match command.split_once(' ').unwrap_or((&command, "")) {
+            ("layout", "") => writeln!(stream.get_mut(), "{}", vmm.layout())?,
             #[cfg(feature = "blk")]
-            ("bind", id) if !*restored => {
-                stream.get_mut().write_all(b"OK\n")?;
-                let disk = receive_descriptor(stream.get_ref())?;
-                // The restored driver knows the capacity already, so no
-                // configuration change is announced.
-                change_block(&vmm, id, |block| block.bind(disk).map(|_| ()))?;
+            ("reopen", id) if !self.loaded => {
+                with_device(
+                    &vmm,
+                    devices::virtio::TYPE_BLOCK,
+                    id,
+                    |block: &mut devices::virtio::Block| block.reopen(),
+                )?;
                 stream.get_mut().write_all(b"OK\n")?;
             }
-            #[cfg(feature = "blk")]
-            ("reopen", id) if !*restored => {
-                change_block(&vmm, id, |block| block.reopen())?;
-                stream.get_mut().write_all(b"OK\n")?;
-            }
-            ("state", length) if !*restored => {
+            ("state", length) if !self.loaded => {
                 let length: usize = length.parse().map_err(io::Error::other)?;
                 if length > MAX_STATE_BYTES {
                     return Err(io::Error::other("machine state exceeds size limit"));
                 }
                 let mut state = vec![0; length];
                 stream.read_exact(&mut state)?;
-                vmm.restore_machine_state(&state, &socket.with_extension("scratch"))?;
-                *restored = true;
+                vmm.restore_machine_state(&state, &self.socket.with_extension("scratch"))?;
+                self.loaded = true;
                 stream.get_mut().write_all(b"OK\n")?;
             }
-            ("run", "") if *restored => {
-                vmm.resume_vcpus()
-                    .map_err(|e| io::Error::other(e.to_string()))?;
+            ("run", "") if self.loaded => {
+                vmm.unquiesce()?;
+                wait_for_vsock_reset(&vmm)?;
+                std::fs::remove_file(&self.socket)?;
                 // It runs, whether or not the caller is still there to hear it.
                 let _ = stream.get_mut().write_all(b"OK\n");
-                wait_for_vsock_reset(&vmm)?;
                 return Ok(true);
             }
             _ => return Err(io::Error::other(format!("unexpected command {command:?}"))),
         }
+        Ok(false)
     }
-    Ok(false)
+}
+
+impl Subscriber for MoveInEndpoint {
+    fn interest_list(&self) -> Vec<EpollEvent> {
+        vec![EpollEvent::new(
+            EventSet::IN,
+            self.listener.as_raw_fd() as u64,
+        )]
+    }
+
+    fn process(&mut self, _: &EpollEvent, events: &mut EventManager) {
+        let stream = match self.listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                if error.kind() != io::ErrorKind::WouldBlock {
+                    error!("move socket accept failed: {error}");
+                }
+                return;
+            }
+        };
+        let reply = stream.try_clone();
+        match self.serve(stream) {
+            Ok(false) => (),
+            Ok(true) => {
+                if let Err(error) = events.unregister(self.listener.as_raw_fd()) {
+                    error!("move socket stays registered: {error:?}");
+                }
+            }
+            Err(error) => report(reply, &error),
+        }
+    }
 }

@@ -38,6 +38,7 @@ pub(crate) const AVAIL_FEATURES: u64 = (1 << uapi::VIRTIO_F_VERSION_1 as u64)
 pub struct Vsock {
     cid: u64,
     queue_event: Option<VirtQueue>,
+    /// The guest comes from another host and does not know it yet.
     restoring: bool,
     /// After a restore: how many event buffers the guest had left once the
     /// transport reset took one.
@@ -189,6 +190,31 @@ impl Vsock {
 }
 
 impl Vsock {
+    /// Sends VIRTIO_VSOCK_EVENT_TRANSPORT_RESET: the guest discards its
+    /// connections to the old host, keeps its listeners and accepts new
+    /// connections.
+    fn reset_transport(&mut self) -> std::io::Result<()> {
+        let no_buffer = || std::io::Error::other("the guest has no buffer for a vsock event");
+        let (DeviceState::Activated(mem, interrupt), Some(events)) =
+            (&self.device_state, &mut self.queue_event)
+        else {
+            return Err(std::io::Error::other("vsock is inactive"));
+        };
+        let descriptor = events.pop(mem).ok_or_else(no_buffer)?;
+        if !descriptor.is_write_only() || descriptor.len < 4 {
+            return Err(no_buffer());
+        }
+        let index = descriptor.index;
+        mem.write_obj(0u32, descriptor.addr)
+            .map_err(std::io::Error::other)?;
+        events
+            .add_used(mem, index, 4)
+            .map_err(std::io::Error::other)?;
+        self.events_at_reset = events.len(mem);
+        interrupt.signal_used_queue();
+        Ok(())
+    }
+
     /// Whether the guest has handled the transport reset of its restore. It
     /// returns the event's buffer afterwards. A connection it accepts earlier
     /// is dropped without a word to this side.
@@ -246,6 +272,10 @@ impl VirtioDevice for Vsock {
     }
 
     fn resume(&mut self) -> std::io::Result<()> {
+        if self.restoring {
+            self.reset_transport()?;
+            self.restoring = false;
+        }
         self.muxer.resume();
         Ok(())
     }
@@ -337,23 +367,8 @@ impl VirtioDevice for Vsock {
             interrupt.clone(),
         );
 
-        if self.restoring {
-            let event_queue = self.queue_event.as_mut().unwrap();
-            let descriptor = event_queue.pop(&mem).ok_or(ActivateError::BadActivate)?;
-            if !descriptor.is_write_only() || descriptor.len < 4 {
-                return Err(ActivateError::BadActivate);
-            }
-            let index = descriptor.index;
-            // VIRTIO_VSOCK_EVENT_TRANSPORT_RESET: discard old host connections,
-            // preserve guest listeners, and accept new connections on this host.
-            mem.write_obj(0u32, descriptor.addr)
-                .map_err(|_| ActivateError::BadActivate)?;
-            event_queue
-                .add_used(&mem, index, 4)
-                .map_err(|_| ActivateError::BadActivate)?;
-            self.events_at_reset = event_queue.len(&mem);
-            interrupt.signal_used_queue();
-            self.restoring = false;
+        if !self.restoring {
+            self.muxer.resume();
         }
         self.device_state = DeviceState::Activated(mem, interrupt);
 

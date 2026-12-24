@@ -1,6 +1,6 @@
 use crate::virtio::descriptor_utils::{Reader, Writer};
 
-use super::super::{DescriptorChain, DeviceQueue, Queue};
+use super::super::{DescriptorChain, DeviceQueue, Queue, QueueState};
 use super::device::{CacheType, DiskProperties, MAX_REQUEST_BYTES};
 
 use crate::virtio::InterruptTransport;
@@ -9,10 +9,11 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::panic::{self, AssertUnwindSafe};
 use std::result;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::Duration;
 use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
-use utils::eventfd::EventFd;
+use utils::eventfd::{EventFd, EFD_NONBLOCK};
 use virtio_bindings::virtio_blk::*;
 use vm_memory::{ByteValued, GuestMemoryMmap};
 
@@ -69,27 +70,42 @@ unsafe impl ByteValued for DiscardWriteData {}
 /// the avail ring.
 const IO_THREADS: usize = 16;
 
+/// The device's handle on the threads that serve its queue.
 pub struct BlockWorker {
-    pub(super) device_queue: DeviceQueue,
+    shared: Arc<Shared>,
+    stop_fd: Arc<EventFd>,
+    thread: thread::JoinHandle<()>,
+}
+
+/// What the device and its I/O threads share.
+struct Shared {
+    serving: Mutex<Serving>,
+    /// A thread that waits for a request should look again.
+    kicked: Condvar,
+    /// The last request in flight was answered.
+    drained: Condvar,
     interrupt: InterruptTransport,
     mem: GuestMemoryMmap,
-    pub(super) disk: DiskProperties,
-    stop_fd: EventFd,
 }
 
 /// The queue and what the I/O threads agree on, under one lock. The lock is
 /// held only to pop and to complete a request, never across its I/O.
-struct Serving<'q> {
-    queue: &'q mut Queue,
+struct Serving {
+    queue: Queue,
+    disk: Arc<DiskProperties>,
+    /// Requests that a thread took and has not answered.
+    in_flight: usize,
+    /// Requests stay in the queue.
+    held: bool,
     stopping: bool,
     /// The guest made the queue unusable; its requests are no longer served.
     broken: bool,
 }
 
-impl Serving<'_> {
+impl Serving {
     /// Pops the next request, if one is available.
     fn next_request<'m>(&mut self, mem: &'m GuestMemoryMmap) -> Option<DescriptorChain<'m>> {
-        while !self.broken {
+        while !self.broken && !self.held {
             let available = self.queue.len(mem);
             // A driver cannot make more requests available than the queue
             // holds; without this check, a guest could keep the device
@@ -136,69 +152,115 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl BlockWorker {
-    pub fn new(
+    /// Starts serving, or holds the requests until `release`. Fails if a
+    /// thread cannot be started, for example under a pids limit, rather than
+    /// leaving a disk that never answers.
+    pub fn start(
         device_queue: DeviceQueue,
         interrupt: InterruptTransport,
         mem: GuestMemoryMmap,
         disk: DiskProperties,
-        stop_fd: EventFd,
-    ) -> Self {
-        Self {
-            device_queue,
+        held: bool,
+    ) -> io::Result<Self> {
+        let DeviceQueue { queue, event } = device_queue;
+        // The guest cannot move the rings once the device is active, so
+        // checking them here keeps every later ring access in bounds.
+        let broken = !queue.is_valid(&mem);
+        let shared = Arc::new(Shared {
+            serving: Mutex::new(Serving {
+                queue,
+                disk: Arc::new(disk),
+                in_flight: 0,
+                held,
+                stopping: false,
+                broken,
+            }),
+            kicked: Condvar::new(),
+            drained: Condvar::new(),
             interrupt,
             mem,
-            disk,
-            stop_fd,
-        }
-    }
-
-    /// Starts serving. Fails if a thread cannot be started, for example under
-    /// a pids limit, rather than leaving a disk that never answers.
-    pub fn run(self) -> io::Result<thread::JoinHandle<Self>> {
+        });
+        let stop_fd = Arc::new(EventFd::new(EFD_NONBLOCK)?);
         let (started, start) = crossbeam_channel::bounded(1);
-        let worker = thread::Builder::new()
-            .name("block worker".into())
-            .spawn(move || {
-                let mut worker = self;
-                worker.serve_until_stopped(started);
-                worker
-            })?;
+        let thread = thread::Builder::new().name("block worker".into()).spawn({
+            let (shared, stop_fd) = (shared.clone(), stop_fd.clone());
+            move || shared.serve_until_stopped(&event, &stop_fd, started)
+        })?;
         match start.recv() {
-            Ok(Ok(())) => Ok(worker),
+            Ok(Ok(())) => Ok(Self {
+                shared,
+                stop_fd,
+                thread,
+            }),
             Ok(Err(e)) => {
-                let _ = worker.join();
+                let _ = thread.join();
                 Err(e)
             }
             Err(_) => Err(io::Error::other("block worker exited before serving")),
         }
     }
 
+    /// Takes no more requests until `release`, and waits for those in flight.
+    /// They cannot be taken back, so at the limit it gives up and goes on.
+    pub fn hold(&self, limit: Duration) -> io::Result<()> {
+        let mut serving = lock(&self.shared.serving);
+        serving.held = true;
+        let (mut serving, _) = self
+            .shared
+            .drained
+            .wait_timeout_while(serving, limit, |serving| serving.in_flight > 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        if serving.in_flight > 0 {
+            serving.held = false;
+            self.shared.kicked.notify_all();
+            return Err(io::Error::other("a disk still waits for its storage"));
+        }
+        Ok(())
+    }
+
+    pub fn release(&self) {
+        lock(&self.shared.serving).held = false;
+        self.shared.kicked.notify_all();
+    }
+
+    /// Serves another disk from the next request on.
+    pub fn replace_disk(&self, disk: DiskProperties) {
+        lock(&self.shared.serving).disk = Arc::new(disk);
+    }
+
+    /// The queue of a held worker.
+    pub fn capture_queue(&self) -> io::Result<QueueState> {
+        let serving = lock(&self.shared.serving);
+        if !serving.held || serving.in_flight > 0 {
+            return Err(io::Error::other("the block device is not paused"));
+        }
+        Ok(serving.queue.capture_state())
+    }
+
+    /// Ends the threads once every request in flight is answered.
+    pub fn stop(self) -> thread::Result<()> {
+        if let Err(e) = self.stop_fd.write(1) {
+            error!("cannot stop the block worker: {e:?}");
+        }
+        self.thread.join()
+    }
+}
+
+impl Shared {
     /// Serves requests on IO_THREADS scoped threads, which complete them in
     /// any order, as virtio allows. Stopping waits only for the requests in
     /// flight, at most one per thread.
-    fn serve_until_stopped(&mut self, started: Sender<io::Result<()>>) {
-        let Self {
-            device_queue,
-            interrupt,
-            mem,
-            disk,
-            stop_fd,
-        } = self;
-        let queue_event = &device_queue.event;
+    fn serve_until_stopped(
+        &self,
+        queue_event: &EventFd,
+        stop_fd: &EventFd,
+        started: Sender<io::Result<()>>,
+    ) {
         let virtq_ev_fd = queue_event.as_raw_fd();
         let stop_ev_fd = stop_fd.as_raw_fd();
-        // The guest cannot move the rings once the device is active, so
-        // checking them here keeps every later ring access in bounds.
-        let broken = !device_queue.queue.is_valid(mem);
-        let serving = Mutex::new(Serving {
-            queue: &mut device_queue.queue,
-            stopping: false,
-            broken,
-        });
-        let kicked = Condvar::new();
         let stop = || {
-            lock(&serving).stopping = true;
-            kicked.notify_all();
+            lock(&self.serving).stopping = true;
+            self.kicked.notify_all();
         };
 
         let epoll = Epoll::new().unwrap();
@@ -217,13 +279,9 @@ impl BlockWorker {
 
         thread::scope(|scope| {
             for _ in 0..IO_THREADS {
-                let (serving, kicked) = (&serving, &kicked);
-                let (interrupt, mem, disk) = (&*interrupt, &*mem, &*disk);
                 let spawned = thread::Builder::new()
                     .name("block io".into())
-                    .spawn_scoped(scope, move || {
-                        serve_requests(serving, kicked, interrupt, mem, disk)
-                    });
+                    .spawn_scoped(scope, || self.serve_requests());
                 if let Err(e) = spawned {
                     stop();
                     let _ = started.send(Err(e));
@@ -246,8 +304,8 @@ impl BlockWorker {
                                     // Taking the lock orders this wake-up after
                                     // a thread that found the queue empty
                                     // started waiting.
-                                    drop(lock(&serving));
-                                    kicked.notify_all();
+                                    drop(lock(&self.serving));
+                                    self.kicked.notify_all();
                                 }
                                 EventSet::IN if source == stop_ev_fd => {
                                     debug!("stopping worker thread");
@@ -270,43 +328,46 @@ impl BlockWorker {
             }
         });
     }
-}
 
-/// One I/O thread: takes the next request, serves it without holding the
-/// queue, and returns it to the guest.
-fn serve_requests(
-    serving: &Mutex<Serving>,
-    kicked: &Condvar,
-    interrupt: &InterruptTransport,
-    mem: &GuestMemoryMmap,
-    disk: &DiskProperties,
-) {
-    loop {
-        let head = {
-            let mut serving = lock(serving);
-            loop {
-                if serving.stopping {
-                    return;
+    /// One I/O thread: takes the next request, serves it without holding the
+    /// queue, and returns it to the guest.
+    fn serve_requests(&self) {
+        let mem = &self.mem;
+        loop {
+            let (head, disk) = {
+                let mut serving = lock(&self.serving);
+                loop {
+                    if serving.stopping {
+                        return;
+                    }
+                    if let Some(head) = serving.next_request(mem) {
+                        serving.in_flight += 1;
+                        break (head, serving.disk.clone());
+                    }
+                    serving = self
+                        .kicked
+                        .wait(serving)
+                        .unwrap_or_else(PoisonError::into_inner);
                 }
-                if let Some(head) = serving.next_request(mem) {
-                    break head;
-                }
-                serving = kicked.wait(serving).unwrap_or_else(PoisonError::into_inner);
+            };
+            let len = serve(&head, mem, &disk);
+            let mut serving = lock(&self.serving);
+            if let Err(e) = serving.queue.add_used(mem, head.index, len) {
+                error!("failed to add used elements to the queue: {e:?}");
             }
-        };
-        let len = serve(&head, mem, disk);
-        let mut serving = lock(serving);
-        if let Err(e) = serving.queue.add_used(mem, head.index, len) {
-            error!("failed to add used elements to the queue: {e:?}");
-        }
-        match serving.queue.needs_notification(mem) {
-            Ok(true) => {
-                if let Err(e) = interrupt.try_signal_used_queue() {
-                    error!("error signalling queue: {e:?}");
+            match serving.queue.needs_notification(mem) {
+                Ok(true) => {
+                    if let Err(e) = self.interrupt.try_signal_used_queue() {
+                        error!("error signalling queue: {e:?}");
+                    }
                 }
+                Ok(false) => {}
+                Err(e) => error!("failed to check virtio-blk notification: {e:?}"),
             }
-            Ok(false) => {}
-            Err(e) => error!("failed to check virtio-blk notification: {e:?}"),
+            serving.in_flight -= 1;
+            if serving.in_flight == 0 {
+                self.drained.notify_all();
+            }
         }
     }
 }
@@ -529,8 +590,7 @@ mod tests {
         queue: VirtQueue<'a>,
         reads: Arc<Reads>,
         kick: Arc<EventFd>,
-        stop: EventFd,
-        worker: thread::JoinHandle<BlockWorker>,
+        worker: BlockWorker,
     }
 
     impl<'a> Guest<'a> {
@@ -547,8 +607,7 @@ mod tests {
             let raw = Raw::<Box<dyn DynStorage>>::open_image_sync(Box::new(slow), false).unwrap();
             let disk = Arc::new(RwLock::new(SyncFormatAccess::new(raw).unwrap()));
             let kick = Arc::new(EventFd::new(0).unwrap());
-            let stop = EventFd::new(0).unwrap();
-            let worker = BlockWorker::new(
+            let worker = BlockWorker::start(
                 DeviceQueue::new(device_queue, kick.clone()),
                 InterruptTransport::new(DummyIrqChip::new().into(), "block".into()).unwrap(),
                 mem.clone(),
@@ -560,16 +619,14 @@ mod tests {
                     None,
                 )
                 .unwrap(),
-                stop.try_clone().unwrap(),
+                false,
             )
-            .run()
             .unwrap();
             Guest {
                 mem,
                 queue,
                 reads,
                 kick,
-                stop,
                 worker,
             }
         }
@@ -628,8 +685,7 @@ mod tests {
         }
 
         fn stop(self) {
-            self.stop.write(1).unwrap();
-            self.worker.join().unwrap();
+            self.worker.stop().unwrap();
         }
     }
 
@@ -752,6 +808,45 @@ mod tests {
         let used = guest.queue.used.ring[0].get().len + guest.queue.used.ring[1].get().len;
         assert_eq!(used, 0x1000);
         assert_eq!(guest.status(1), VIRTIO_BLK_S_OK);
+        guest.stop();
+    }
+
+    #[test]
+    fn a_held_worker_leaves_requests_in_the_queue_until_released() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x100000)]).unwrap();
+        let guest = Guest::start(&mem, |_| {});
+        guest.worker.hold(Duration::ZERO).unwrap();
+        guest.add_read(0);
+        guest.queue.avail.idx.set(1);
+        guest.kick.write(1).unwrap();
+        thread::sleep(READ_LATENCY);
+        assert_eq!(guest.reads.most.load(Ordering::SeqCst), 0);
+        guest.worker.capture_queue().unwrap();
+
+        guest.worker.release();
+        guest.submit(1);
+        assert_eq!(guest.status(0), VIRTIO_BLK_S_OK);
+        guest.stop();
+    }
+
+    #[test]
+    fn a_worker_whose_storage_is_too_slow_to_hold_goes_on_at_once() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x100000)]).unwrap();
+        let guest = Guest::start(&mem, |_| {});
+        guest.add_read(0);
+        guest.queue.avail.idx.set(1);
+        guest.kick.write(1).unwrap();
+        while guest.reads.now.load(Ordering::SeqCst) == 0 {
+            thread::yield_now();
+        }
+        assert!(guest.worker.hold(Duration::ZERO).is_err());
+        assert!(guest.worker.capture_queue().is_err());
+        // The next request does not wait for the slow one.
+        guest.add_read(1);
+        guest.submit(2);
+        assert_eq!(guest.reads.most.load(Ordering::SeqCst), 2);
+
+        guest.worker.hold(READ_LATENCY * 4).unwrap();
         guest.stop();
     }
 }
