@@ -105,7 +105,9 @@ struct HandleData {
     inode: Inode,
     file: RwLock<GuestFile>,
     exported: Mutex<Option<FdPermit>>,
-    directory: RwLock<Option<Vec<live_move::DirectoryEntry>>>,
+    /// What the source host listed in this directory, for a guest that moved
+    /// here while it was reading it (see `live_move::continue_listing`).
+    moved_listing: Mutex<Option<Vec<live_move::DirectoryEntry>>>,
 }
 
 #[repr(C, packed)]
@@ -1497,7 +1499,6 @@ pub struct Config {
     /// Table of exported FDs to share with other subsystems.
     pub export_table: Option<ExportTable>,
     pub allow_root_dir_delete: bool,
-    pub movable: bool,
 }
 
 impl Default for Config {
@@ -1515,7 +1516,6 @@ impl Default for Config {
             export_fsid: 0,
             export_table: None,
             allow_root_dir_delete: false,
-            movable: false,
         }
     }
 }
@@ -1939,113 +1939,95 @@ impl PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
-        if !self.cfg.movable {
-            let mut buf = vec![0; size as usize];
+        {
+            let mut listing = data.moved_listing.lock().unwrap();
+            if offset == 0 {
+                // The guest starts over, so it gets this host's listing.
+                *listing = None;
+            } else if let Some(entries) = listing.as_ref() {
+                return live_move::continue_listing(entries, offset, add_entry);
+            }
+        }
 
-            {
-                // Since we are going to work with the kernel offset, we have to acquire the file lock
-                // for both the `lseek64` and `getdents64` syscalls to ensure that no other thread
-                // changes the kernel offset while we are using it.
-                let dir = data.file.write().unwrap();
+        let mut buf = vec![0; size as usize];
 
-                // Safe because this doesn't modify any memory and we check the return value.
-                let res = unsafe {
-                    libc::lseek64(dir.as_raw_fd(), offset as libc::off64_t, libc::SEEK_SET)
-                };
-                if res < 0 {
-                    return Err(io::Error::last_os_error());
-                }
+        {
+            // Since we are going to work with the kernel offset, we have to acquire the file lock
+            // for both the `lseek64` and `getdents64` syscalls to ensure that no other thread
+            // changes the kernel offset while we are using it.
+            let dir = data.file.write().unwrap();
 
-                // Safe because the kernel guarantees that it will only write to `buf` and we check the
-                // return value.
-                let res = unsafe {
-                    libc::syscall(
-                        libc::SYS_getdents64,
-                        dir.as_raw_fd(),
-                        buf.as_mut_ptr() as *mut LinuxDirent64,
-                        size as libc::c_int,
-                    )
-                };
-                if res < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                buf.resize(res as usize, 0);
-
-                // Explicitly drop the lock so that it's not held while we fill in the fuse buffer.
-                mem::drop(dir);
+            // Safe because this doesn't modify any memory and we check the return value.
+            let res =
+                unsafe { libc::lseek64(dir.as_raw_fd(), offset as libc::off64_t, libc::SEEK_SET) };
+            if res < 0 {
+                return Err(io::Error::last_os_error());
             }
 
-            let mut rem = &buf[..];
-            while !rem.is_empty() {
-                // We only use debug asserts here because these values are coming from the kernel and we
-                // trust them implicitly.
-                debug_assert!(
-                    rem.len() >= size_of::<LinuxDirent64>(),
-                    "not enough space left in `rem`"
-                );
-
-                let (front, back) = rem.split_at(size_of::<LinuxDirent64>());
-
-                let dirent64 = LinuxDirent64::from_slice(front)
-                    .expect("unable to get LinuxDirent64 from slice");
-
-                let namelen = dirent64.d_reclen as usize - size_of::<LinuxDirent64>();
-                debug_assert!(namelen <= back.len(), "back is smaller than `namelen`");
-
-                let name = &back[..namelen];
-                let term = name
-                    .iter()
-                    .position(|&a| a == 0)
-                    .expect("LinuxDirent64 name not NUL-terminated");
-                let name = &name[..term];
-                let res = if name == b"." || name == b".." {
-                    // We don't want to report the "." and ".." entries. However, returning `Ok(0)` will
-                    // break the loop so return `Ok` with a non-zero value instead.
-                    Ok(1)
-                } else {
-                    add_entry(DirEntry {
-                        ino: dirent64.d_ino,
-                        offset: dirent64.d_off as u64,
-                        type_: u32::from(dirent64.d_ty),
-                        name,
-                    })
-                };
-
-                debug_assert!(
-                    rem.len() >= dirent64.d_reclen as usize,
-                    "rem is smaller than `d_reclen`"
-                );
-
-                match res {
-                    Ok(0) => break,
-                    Ok(_) => rem = &rem[dirent64.d_reclen as usize..],
-                    Err(e) => return Err(e),
-                }
+            // Safe because the kernel guarantees that it will only write to `buf` and we check the
+            // return value.
+            let res = unsafe {
+                libc::syscall(
+                    libc::SYS_getdents64,
+                    dir.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut LinuxDirent64,
+                    size as libc::c_int,
+                )
+            };
+            if res < 0 {
+                return Err(io::Error::last_os_error());
             }
+            buf.resize(res as usize, 0);
 
-            return Ok(());
+            // Explicitly drop the lock so that it's not held while we fill in the fuse buffer.
+            mem::drop(dir);
         }
 
-        // Guest cookies are logical entry positions, independent of host getdents
-        // offsets. Keep the enumeration with the handle across checkpoint/restore.
-        let mut directory = data.directory.write().unwrap();
-        if offset == 0 || directory.is_none() {
-            *directory = Some(live_move::read_directory(&data.file.write().unwrap())?);
-        }
-        let entries = directory.as_ref().unwrap();
-        let start = usize::try_from(offset).map_err(|_| einval())?;
-        if start > entries.len() {
-            return Err(einval());
-        }
-        for (index, entry) in entries.iter().enumerate().skip(start) {
-            if add_entry(DirEntry {
-                ino: entry.inode,
-                offset: (index + 1) as u64,
-                type_: entry.kind,
-                name: &entry.name,
-            })? == 0
-            {
-                break;
+        let mut rem = &buf[..];
+        while !rem.is_empty() {
+            // We only use debug asserts here because these values are coming from the kernel and we
+            // trust them implicitly.
+            debug_assert!(
+                rem.len() >= size_of::<LinuxDirent64>(),
+                "not enough space left in `rem`"
+            );
+
+            let (front, back) = rem.split_at(size_of::<LinuxDirent64>());
+
+            let dirent64 =
+                LinuxDirent64::from_slice(front).expect("unable to get LinuxDirent64 from slice");
+
+            let namelen = dirent64.d_reclen as usize - size_of::<LinuxDirent64>();
+            debug_assert!(namelen <= back.len(), "back is smaller than `namelen`");
+
+            let name = &back[..namelen];
+            let term = name
+                .iter()
+                .position(|&a| a == 0)
+                .expect("LinuxDirent64 name not NUL-terminated");
+            let name = &name[..term];
+            let res = if name == b"." || name == b".." {
+                // We don't want to report the "." and ".." entries. However, returning `Ok(0)` will
+                // break the loop so return `Ok` with a non-zero value instead.
+                Ok(1)
+            } else {
+                add_entry(DirEntry {
+                    ino: dirent64.d_ino,
+                    offset: dirent64.d_off as u64,
+                    type_: u32::from(dirent64.d_ty),
+                    name,
+                })
+            };
+
+            debug_assert!(
+                rem.len() >= dirent64.d_reclen as usize,
+                "rem is smaller than `d_reclen`"
+            );
+
+            match res {
+                Ok(0) => break,
+                Ok(_) => rem = &rem[dirent64.d_reclen as usize..],
+                Err(e) => return Err(e),
             }
         }
 
@@ -2082,7 +2064,7 @@ impl PassthroughFs {
             inode,
             file,
             exported: Default::default(),
-            directory: RwLock::new(None),
+            moved_listing: Mutex::new(None),
         };
 
         self.handles.write().unwrap().insert(handle, Arc::new(data));
@@ -2656,7 +2638,7 @@ impl FileSystem for PassthroughFs {
             inode: entry.inode,
             file,
             exported: Default::default(),
-            directory: RwLock::new(None),
+            moved_listing: Mutex::new(None),
         };
 
         self.handles.write().unwrap().insert(handle, Arc::new(data));

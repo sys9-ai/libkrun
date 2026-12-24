@@ -70,11 +70,6 @@ pub struct Fs {
 }
 
 impl Fs {
-    #[cfg(target_os = "linux")]
-    pub fn make_movable(&mut self) {
-        self.passthrough_cfg.movable = true;
-    }
-
     /// `vcpus` is the VM's vCPU count, which bounds how many of the share's
     /// requests are served at once.
     #[allow(clippy::too_many_arguments)]

@@ -4,7 +4,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 /// What the files that a guest deleted but keeps open may hold together.
@@ -13,6 +13,8 @@ const MAX_UNLINKED_BYTES: u64 = 64 << 20;
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct DirectoryEntry {
     pub inode: u64,
+    /// The source host's cookie of the entry, from which the guest reads on.
+    pub offset: u64,
     pub kind: u32,
     pub name: Vec<u8>,
 }
@@ -45,7 +47,9 @@ struct SavedHandle {
     handle: u64,
     inode: u64,
     flags: i32,
-    directory: Option<Vec<DirectoryEntry>>,
+    /// What a directory holds, because the guest may be in the middle of
+    /// reading it and hold a cookie that only the source host understands.
+    listing: Option<Vec<DirectoryEntry>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -244,16 +248,22 @@ impl PassthroughFs {
                     "exported filesystem handles cannot be checkpointed",
                 ));
             }
-            let file = data.file.read().unwrap();
+            let file = data.file.write().unwrap();
             let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
             if flags < 0 {
                 return Err(io::Error::last_os_error());
             }
+            let moved_listing = data.moved_listing.lock().unwrap().clone();
+            let listing = match moved_listing {
+                Some(entries) => Some(entries),
+                None if file.metadata()?.is_dir() => Some(read_directory(&file)?),
+                None => None,
+            };
             handles.push(SavedHandle {
                 handle,
                 inode: data.inode,
                 flags,
-                directory: data.directory.read().unwrap().clone(),
+                listing,
             });
         }
         Ok(FilesystemState {
@@ -443,7 +453,7 @@ impl PassthroughFs {
                     inode: saved.inode,
                     file: RwLock::new(file),
                     exported: Default::default(),
-                    directory: RwLock::new(saved.directory),
+                    moved_listing: Mutex::new(saved.listing),
                 }),
             );
         }
@@ -458,7 +468,39 @@ impl PassthroughFs {
     }
 }
 
-pub(crate) fn read_directory(file: &File) -> io::Result<Vec<DirectoryEntry>> {
+/// Goes on with a listing that the guest began on the source host, after the
+/// entry with the cookie `offset`.
+pub(crate) fn continue_listing<F>(
+    entries: &[DirectoryEntry],
+    offset: u64,
+    mut add_entry: F,
+) -> io::Result<()>
+where
+    F: FnMut(DirEntry) -> io::Result<usize>,
+{
+    let last = entries
+        .iter()
+        .position(|entry| entry.offset == offset)
+        .ok_or_else(einval)?;
+    for entry in &entries[last + 1..] {
+        let added = add_entry(DirEntry {
+            ino: entry.inode,
+            offset: entry.offset,
+            type_: entry.kind,
+            name: &entry.name,
+        })?;
+        if added == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn read_directory(file: &File) -> io::Result<Vec<DirectoryEntry>> {
+    // A deleted directory has nothing to list, not even for getdents64.
+    if file.metadata()?.nlink() == 0 {
+        return Ok(Vec::new());
+    }
     if unsafe { libc::lseek64(file.as_raw_fd(), 0, libc::SEEK_SET) } < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -501,6 +543,7 @@ pub(crate) fn read_directory(file: &File) -> io::Result<Vec<DirectoryEntry>> {
                 }
                 entries.push(DirectoryEntry {
                     inode: entry.d_ino,
+                    offset: entry.d_off as u64,
                     kind: u32::from(entry.d_ty),
                     name: name.to_vec(),
                 });
@@ -527,7 +570,6 @@ mod tests {
         std::fs::write(source.join("second"), b"second").unwrap();
         let fs = PassthroughFs::new(Config {
             root_dir: source.to_str().unwrap().into(),
-            movable: true,
             ..Config::default()
         })
         .unwrap();
@@ -540,17 +582,19 @@ mod tests {
             .do_open(fuse::ROOT_ID, false, libc::O_DIRECTORY as u32)
             .unwrap();
         let directory = directory.unwrap();
+        std::fs::rename(source.join("before"), source.join("after")).unwrap();
         let mut first_name = Vec::new();
+        let mut position = 0;
         fs.do_readdir(fuse::ROOT_ID, directory, 4096, 0, |entry| {
             if first_name.is_empty() {
                 first_name = entry.name.to_vec();
+                position = entry.offset;
                 Ok(1)
             } else {
                 Ok(0)
             }
         })
         .unwrap();
-        std::fs::rename(source.join("before"), source.join("after")).unwrap();
         let payloads = base.join("payloads");
         std::fs::create_dir(&payloads).unwrap();
         let state = fs.capture_state(&payloads).unwrap();
@@ -561,7 +605,6 @@ mod tests {
 
         let restored = PassthroughFs::new(Config {
             root_dir: target.to_str().unwrap().into(),
-            movable: true,
             ..Config::default()
         })
         .unwrap();
@@ -585,13 +628,21 @@ mod tests {
         );
         let mut remaining = Vec::new();
         restored
-            .do_readdir(fuse::ROOT_ID, directory, 4096, 1, |entry| {
+            .do_readdir(fuse::ROOT_ID, directory, 4096, position, |entry| {
                 remaining.push(entry.name.to_vec());
                 Ok(1)
             })
             .unwrap();
         assert_eq!(remaining.len(), 1);
         assert_ne!(remaining[0], first_name);
+        let mut again = 0;
+        restored
+            .do_readdir(fuse::ROOT_ID, directory, 4096, 0, |_| {
+                again += 1;
+                Ok(1)
+            })
+            .unwrap();
+        assert_eq!(again, 2);
         assert_eq!(
             restored.do_lookup(fuse::ROOT_ID, c"after").unwrap().inode,
             inode
@@ -606,7 +657,6 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let config = Config {
             root_dir: base.to_str().unwrap().into(),
-            movable: true,
             ..Config::default()
         };
         let source = PassthroughFs::new(config.clone()).unwrap();

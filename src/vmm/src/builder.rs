@@ -1030,8 +1030,6 @@ pub fn build_microvm(
     #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
     attach_fs_devices(
         &mut vmm,
-        cfg!(all(target_os = "linux", target_arch = "x86_64"))
-            && (vm_resources.move_socket.is_some() || vm_resources.move_in_socket.is_some()),
         &vm_resources.fs,
         vm_resources.vm_config().vcpu_count.unwrap(),
         &mut _shm_manager,
@@ -1959,7 +1957,6 @@ fn attach_mmio_device(
 #[allow(clippy::too_many_arguments)]
 fn attach_fs_devices(
     vmm: &mut Vmm,
-    _movable: bool,
     fs_devs: &[FsDeviceConfig],
     vcpus: u8,
     shm_manager: &mut ShmManager,
@@ -1984,11 +1981,6 @@ fn attach_fs_devices(
             )
             .unwrap(),
         ));
-
-        #[cfg(target_os = "linux")]
-        if _movable {
-            fs.lock().unwrap().make_movable();
-        }
 
         let id = format!("{}{}", String::from(fs.lock().unwrap().id()), i);
 
