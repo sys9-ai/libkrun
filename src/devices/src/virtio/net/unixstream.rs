@@ -10,16 +10,19 @@ use std::{
 use crate::virtio::net::backend::ConnectError;
 
 use super::backend::{NetBackend, ReadError, WriteError};
-use super::write_virtio_net_hdr;
+use super::VNET_HDR_LEN;
 
-/// Each frame the network proxy is prepended by a 4 byte "header".
-/// It is interpreted as a big-endian u32 integer and is the length of the following ethernet frame.
-const FRAME_HEADER_LEN: usize = 4;
+/// Each frame starts with the length of the ethernet frame as a big-endian u32, then the fields of
+/// its `virtio_net_hdr` that carry offloads: `flags`, `gso_type`, `gso_size`, `csum_start` and
+/// `csum_offset`, as the guest encodes them. So a proxy can pass on a frame that is not segmented
+/// or has no checksum yet, in both directions. `hdr_len` is only a hint and `num_buffers` unused.
+/// This takes exactly the place of the `virtio_net_hdr` in a frame buffer.
+const FRAME_HEADER_LEN: usize = VNET_HDR_LEN;
 
 pub struct Unixstream {
     fd: OwnedFd,
-    // 0 when a frame length has not been read
-    expecting_frame_length: u32,
+    // The header of the frame to read next, once that has been read
+    expecting_frame: Option<[u8; FRAME_HEADER_LEN]>,
     // 0 if last write is fully complete, otherwise the length that was written
     last_partial_write_length: usize,
 }
@@ -39,7 +42,7 @@ impl Unixstream {
 
         Self {
             fd,
-            expecting_frame_length: 0,
+            expecting_frame: None,
             last_partial_write_length: 0,
         }
     }
@@ -68,7 +71,7 @@ impl Unixstream {
 
         Ok(Self {
             fd,
-            expecting_frame_length: 0,
+            expecting_frame: None,
             last_partial_write_length: 0,
         })
     }
@@ -151,19 +154,22 @@ impl Unixstream {
 impl NetBackend for Unixstream {
     /// Try to read a frame from the proxy. If no bytes are available reports ReadError::NothingRead
     fn read_frame(&mut self, buf: &mut [u8]) -> Result<usize, ReadError> {
-        if self.expecting_frame_length == 0 {
-            self.expecting_frame_length = {
-                let mut frame_length_buf = [0u8; FRAME_HEADER_LEN];
-                self.read_loop(&mut frame_length_buf, false)?;
-                u32::from_be_bytes(frame_length_buf)
-            };
-        }
-
-        let hdr_len = write_virtio_net_hdr(buf);
-        let buf = &mut buf[hdr_len..];
-        let frame_length = self.expecting_frame_length as usize;
-        self.read_loop(&mut buf[..frame_length], false)?;
-        self.expecting_frame_length = 0;
+        let header = match self.expecting_frame {
+            Some(header) => header,
+            None => {
+                let mut header = [0u8; FRAME_HEADER_LEN];
+                self.read_loop(&mut header, false)?;
+                *self.expecting_frame.insert(header)
+            }
+        };
+        let frame_length = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+        let hdr_len = VNET_HDR_LEN;
+        let (vnet_hdr, frame) = buf.split_at_mut(hdr_len);
+        self.read_loop(&mut frame[..frame_length], false)?;
+        vnet_hdr.fill(0);
+        vnet_hdr[..2].copy_from_slice(&header[4..6]);
+        vnet_hdr[4..10].copy_from_slice(&header[6..12]);
+        self.expecting_frame = None;
         log::trace!("Read eth frame from network proxy: {frame_length} bytes");
         Ok(hdr_len + frame_length)
     }
@@ -188,8 +194,10 @@ impl NetBackend for Unixstream {
         assert!(buf.len() > hdr_len);
         let frame_length = buf.len() - hdr_len;
 
-        buf[hdr_len - FRAME_HEADER_LEN..hdr_len]
-            .copy_from_slice(&(frame_length as u32).to_be_bytes());
+        let vnet_hdr = &mut buf[hdr_len - VNET_HDR_LEN..hdr_len];
+        vnet_hdr.copy_within(4..10, 6);
+        vnet_hdr.copy_within(..2, 4);
+        vnet_hdr[..4].copy_from_slice(&(frame_length as u32).to_be_bytes());
 
         self.write_loop(&buf[hdr_len - FRAME_HEADER_LEN..])?;
         Ok(())
