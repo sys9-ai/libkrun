@@ -228,3 +228,46 @@ impl NetBackend for Unixstream {
         self.fd.as_raw_fd()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    // flags, gso_type, hdr_len, gso_size, csum_start, csum_offset, num_buffers
+    const FROM_GUEST: [u8; VNET_HDR_LEN] = [1, 1, 54, 0, 0xa8, 5, 34, 0, 16, 0, 0, 0];
+    const FRAME: &[u8] = b"an unsegmented frame";
+    // length, flags, gso_type, gso_size, csum_start, csum_offset
+    const ON_THE_WIRE: [u8; FRAME_HEADER_LEN] =
+        [0, 0, 0, FRAME.len() as u8, 1, 1, 0xa8, 5, 34, 0, 16, 0];
+
+    #[test]
+    fn a_frame_keeps_its_offload_fields_in_both_directions() {
+        let (ours, mut proxy) = UnixStream::pair().unwrap();
+        let mut backend = Unixstream::new(ours.into());
+
+        let mut buffer = [&FROM_GUEST[..], FRAME].concat();
+        backend.write_frame(VNET_HDR_LEN, &mut buffer).unwrap();
+        let mut sent = vec![0; FRAME_HEADER_LEN + FRAME.len()];
+        proxy.read_exact(&mut sent).unwrap();
+        assert_eq!(sent, [&ON_THE_WIRE[..], FRAME].concat());
+
+        // The header may arrive before the rest of the frame.
+        proxy.write_all(&ON_THE_WIRE).unwrap();
+        let mut buffer = vec![0xff; 100];
+        assert!(matches!(
+            backend.read_frame(&mut buffer),
+            Err(ReadError::NothingRead)
+        ));
+        proxy.write_all(FRAME).unwrap();
+        let length = backend.read_frame(&mut buffer).unwrap();
+        assert_eq!(length, VNET_HDR_LEN + FRAME.len());
+        // hdr_len and num_buffers are not passed on.
+        assert_eq!(
+            buffer[..VNET_HDR_LEN],
+            [1, 1, 0, 0, 0xa8, 5, 34, 0, 16, 0, 0, 0]
+        );
+        assert_eq!(&buffer[VNET_HDR_LEN..length], FRAME);
+    }
+}

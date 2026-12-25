@@ -676,6 +676,7 @@ mod tests {
 
         for _ in 0..2 {
             proxy_end.write_all(&64u32.to_be_bytes()).unwrap();
+            proxy_end.write_all(&[0; 8]).unwrap();
             proxy_end.write_all(&[0xab; 64]).unwrap();
         }
         worker.process_backend_socket_readable();
