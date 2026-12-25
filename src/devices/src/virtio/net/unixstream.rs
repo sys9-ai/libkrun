@@ -85,11 +85,15 @@ impl Unixstream {
         let flags = MsgFlags::MSG_DONTWAIT;
 
         if !block_until_has_data {
-            match recv(self.fd.as_raw_fd(), buf, flags) {
+            let mut received = recv(self.fd.as_raw_fd(), buf, flags);
+            while received == Err(nix::Error::EINTR) {
+                received = recv(self.fd.as_raw_fd(), buf, flags);
+            }
+            match received {
                 Ok(0) if !buf.is_empty() => return Err(ReadError::Internal(nix::Error::EPIPE)),
                 Ok(size) => bytes_read += size,
                 #[allow(unreachable_patterns)]
-                Err(nix::Error::EAGAIN | nix::Error::EWOULDBLOCK | nix::Error::EINTR) => {
+                Err(nix::Error::EAGAIN | nix::Error::EWOULDBLOCK) => {
                     return Err(ReadError::NothingRead)
                 }
                 Err(e) => return Err(ReadError::Internal(e)),
