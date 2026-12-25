@@ -505,8 +505,12 @@ int32_t krun_add_virtiofs5(uint32_t ctx_id,
                             NET_FEATURE_HOST_TSO4 | NET_FEATURE_HOST_UFO
 /**
  * Adds an independent virtio-net device connected to a
- * unixstream-based userspace network proxy, such as passt or
- * socket_vmnet.
+ * unixstream-based userspace network proxy.
+ *
+ * In this fork each frame follows a header of 12 bytes: its length as a
+ * big-endian uint32, then flags, gso_type, gso_size, csum_start and
+ * csum_offset of its virtio_net_hdr. Proxies that expect only the length, such
+ * as passt and socket_vmnet, do not work.
  *
  * The "krun_add_net_*" functions can be called multiple times for
  * adding multiple virtio-net devices. In the guest the interfaces

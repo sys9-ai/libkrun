@@ -9,7 +9,7 @@ use crate::virtio::{DeviceQueue, InterruptTransport};
 
 use super::backend::{NetBackend, ReadError, WriteError};
 use super::device::{FrontendError, RxError, TxError, VirtioNetBackend};
-use super::VNET_HDR_LEN;
+use super::{ETHERNET_HDR_LEN, VNET_HDR_LEN};
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
@@ -434,7 +434,12 @@ impl NetWorker {
             };
 
             let has_new_entries = self.tx_q.queue.enable_notification(&self.mem).unwrap();
-            if self.tx_has_deferred_frame || !has_new_entries {
+            // An unfinished write goes on when the socket is writable again. The
+            // backend may first need this thread to read from the socket.
+            if self.tx_has_deferred_frame
+                || self.backend.has_unfinished_write()
+                || !has_new_entries
+            {
                 break;
             }
         }
@@ -488,6 +493,16 @@ impl NetWorker {
                         break;
                     }
                 }
+            }
+
+            // The guest gave no Ethernet frame. Neither a backend nor the network
+            // behind it expects that.
+            if read_count < VNET_HDR_LEN + ETHERNET_HDR_LEN {
+                tx_queue
+                    .add_used(&self.mem, head_index, 0)
+                    .map_err(TxError::QueueError)?;
+                raise_irq = true;
+                continue;
             }
 
             self.tx_frame_len = read_count;

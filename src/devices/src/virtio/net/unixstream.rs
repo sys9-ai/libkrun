@@ -86,9 +86,10 @@ impl Unixstream {
 
         if !block_until_has_data {
             match recv(self.fd.as_raw_fd(), buf, flags) {
+                Ok(0) if !buf.is_empty() => return Err(ReadError::Internal(nix::Error::EPIPE)),
                 Ok(size) => bytes_read += size,
                 #[allow(unreachable_patterns)]
-                Err(nix::Error::EAGAIN | nix::Error::EWOULDBLOCK) => {
+                Err(nix::Error::EAGAIN | nix::Error::EWOULDBLOCK | nix::Error::EINTR) => {
                     return Err(ReadError::NothingRead)
                 }
                 Err(e) => return Err(ReadError::Internal(e)),
@@ -107,7 +108,9 @@ impl Unixstream {
                     log::warn!("read_loop: unexpected EAGAIN/EWOULDBLOCK on blocking socket");
                     continue;
                 }
+                Err(nix::Error::EINTR) => continue,
                 Err(e) => return Err(ReadError::Internal(e)),
+                Ok(0) => return Err(ReadError::Internal(nix::Error::EPIPE)),
                 Ok(size) => {
                     bytes_read += size;
                     //log::trace!("proxy recv {}/{}", bytes_read, buf.len());
@@ -142,6 +145,7 @@ impl Unixstream {
                         return Err(WriteError::PartialWrite);
                     }
                 }
+                Err(nix::Error::EINTR) => continue,
                 Err(nix::Error::EPIPE) => return Err(WriteError::ProcessNotRunning),
                 Err(e) => return Err(WriteError::Internal(e)),
             }
@@ -269,5 +273,14 @@ mod tests {
             [1, 1, 0, 0, 0xa8, 5, 34, 0, 16, 0, 0, 0]
         );
         assert_eq!(&buffer[VNET_HDR_LEN..length], FRAME);
+
+        // It may also end in the middle.
+        proxy.write_all(&ON_THE_WIRE).unwrap();
+        proxy.write_all(&FRAME[1..]).unwrap();
+        drop(proxy);
+        assert!(matches!(
+            backend.read_frame(&mut buffer),
+            Err(ReadError::Internal(nix::Error::EPIPE))
+        ));
     }
 }
