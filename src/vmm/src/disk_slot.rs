@@ -3,8 +3,9 @@
 //!
 //! A VM booted with empty slots (`krun_add_disk_slot`) serves disks that did
 //! not exist when it booted. Each connection binds one disk: the client sends
-//! the line `bind <block_id>\n` and the disk's descriptor (SCM_RIGHTS) in one
-//! message, then reads `OK <sectors>\n` or `ERROR <reason>\n`. The VMM never
+//! the line `<how> <block_id>\n` and the disk's descriptor (SCM_RIGHTS) in one
+//! message, then reads `OK <sectors>\n` or `ERROR <reason>\n`. `how` is `bind` or
+//! `bind-at-reset`, after the methods of [`Block`]. The VMM never
 //! opens a path for a bound disk, so the client both chooses the device and
 //! proves its ownership; [`Block::bind`] states what the descriptor must be.
 //!
@@ -46,7 +47,7 @@ impl DiskSlotEndpoint {
 
     fn bind_disk(&self, stream: &UnixStream) -> io::Result<u64> {
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        let (block_id, disk) = receive_bind(stream)?;
+        let (how, block_id, disk) = receive_bind(stream)?;
         let vmm = self.vmm.lock().unwrap();
         let bus = vmm
             .get_bus_device(DeviceType::Virtio(TYPE_BLOCK), &block_id)
@@ -58,12 +59,18 @@ impl DiskSlotEndpoint {
             .as_mut_any()
             .downcast_mut::<MmioTransport>()
             .ok_or_else(|| io::Error::other("unsupported block transport"))?;
-        let sectors = transport
-            .locked_device()
-            .as_mut_any()
-            .downcast_mut::<Block>()
-            .ok_or_else(|| io::Error::other(format!("{block_id} is not a block device")))?
-            .bind(disk)?;
+        let sectors = {
+            let mut device = transport.locked_device();
+            let block = device
+                .as_mut_any()
+                .downcast_mut::<Block>()
+                .ok_or_else(|| io::Error::other(format!("{block_id} is not a block device")))?;
+            match how.as_str() {
+                "bind" => block.bind(disk)?,
+                "bind-at-reset" => block.bind_at_reset(disk)?,
+                _ => return Err(io::Error::other(format!("unknown command {how}"))),
+            }
+        };
         transport
             .notify_config_change()
             .map_err(|error| io::Error::other(format!("config change interrupt: {error:?}")))?;
@@ -71,8 +78,8 @@ impl DiskSlotEndpoint {
     }
 }
 
-/// Receives one `bind <block_id>\n` command and the one descriptor sent with it.
-fn receive_bind(stream: &UnixStream) -> io::Result<(String, File)> {
+/// Receives one `<how> <block_id>\n` command and the one descriptor sent with it.
+fn receive_bind(stream: &UnixStream) -> io::Result<(String, String, File)> {
     let mut command = [0u8; MAX_COMMAND_BYTES];
     let mut space = nix::cmsg_space!([std::os::fd::RawFd; 1]);
     let mut iov = [IoSliceMut::new(&mut command)];
@@ -94,14 +101,14 @@ fn receive_bind(stream: &UnixStream) -> io::Result<(String, File)> {
     let [disk]: [File; 1] = descriptors
         .try_into()
         .map_err(|_| io::Error::other("expected exactly one disk descriptor"))?;
-    let block_id = std::str::from_utf8(&command[..length])
+    let (how, block_id) = std::str::from_utf8(&command[..length])
         .ok()
         .filter(|_| !truncated)
         .and_then(|command| command.strip_suffix('\n'))
-        .and_then(|command| command.strip_prefix("bind "))
-        .filter(|id| !id.is_empty() && !id.contains(char::is_whitespace))
-        .ok_or_else(|| io::Error::other("expected bind <block_id>"))?;
-    Ok((block_id.to_owned(), disk))
+        .and_then(|command| command.split_once(' '))
+        .filter(|(_, id)| !id.is_empty() && !id.contains(char::is_whitespace))
+        .ok_or_else(|| io::Error::other("expected <how> <block_id>"))?;
+    Ok((how.to_owned(), block_id.to_owned(), disk))
 }
 
 impl Subscriber for DiskSlotEndpoint {
@@ -141,7 +148,7 @@ mod tests {
     use std::os::fd::RawFd;
     use std::os::unix::fs::MetadataExt;
 
-    fn send(command: &[u8], files: &[&File]) -> io::Result<(String, File)> {
+    fn send(command: &[u8], files: &[&File]) -> io::Result<(String, String, File)> {
         let (client, server) = UnixStream::pair().unwrap();
         let fds: Vec<RawFd> = files.iter().map(|file| file.as_raw_fd()).collect();
         let rights = [ControlMessage::ScmRights(&fds)];
@@ -160,8 +167,8 @@ mod tests {
     #[test]
     fn a_bind_carries_one_block_id_and_one_descriptor() {
         let file = File::open("/dev/null").unwrap();
-        let (block_id, received) = send(b"bind vdb\n", &[&file]).unwrap();
-        assert_eq!(block_id, "vdb");
+        let (how, block_id, received) = send(b"bind vdb\n", &[&file]).unwrap();
+        assert_eq!((how.as_str(), block_id.as_str()), ("bind", "vdb"));
         assert_eq!(
             received.metadata().unwrap().ino(),
             file.metadata().unwrap().ino()

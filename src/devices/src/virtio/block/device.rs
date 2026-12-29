@@ -384,6 +384,10 @@ pub struct Block {
     opened: Option<OpenedImage>,
     /// No disk is bound yet (see [`Block::new_slot`]).
     is_empty_slot: bool,
+    /// Takes the place of `disk` when the guest resets the device (see
+    /// [`Block::bind_at_reset`]).
+    #[cfg(target_os = "linux")]
+    after_reset: Option<DiskProperties>,
     worker: Option<BlockWorker>,
     /// The device goes on from another host's state, once resumed.
     restoring: bool,
@@ -595,6 +599,8 @@ impl Block {
             disk_image_id: backing.image_id,
             opened: None,
             is_empty_slot: false,
+            #[cfg(target_os = "linux")]
+            after_reset: None,
             avail_features,
             acked_features: 0u64,
             device_state: DeviceState::Inactive,
@@ -606,9 +612,9 @@ impl Block {
     /// Serve `disk` from this empty slot, and return its capacity in sectors.
     /// The caller then signals a config change so the guest reads it.
     ///
-    /// `disk` is a writable raw Linux block device, open read-write with
-    /// O_DIRECT like a disk added with direct I/O. It must hold the device's
-    /// exclusive claim (O_EXCL): the VMM cannot open the device itself, and
+    /// `disk` is a raw image file or a Linux block device, open read-write with
+    /// O_DIRECT like a disk added with direct I/O. For a block device it must hold
+    /// the exclusive claim (O_EXCL): the VMM cannot open the device itself, and
     /// the claim must last while the guest can write, so the device keeps
     /// this description until the VMM exits. Discards share it. Because it
     /// holds the claim, BLKDISCARD drops the device's page cache itself
@@ -620,6 +626,40 @@ impl Block {
     /// empty.
     #[cfg(target_os = "linux")]
     pub fn bind(&mut self, disk: File) -> io::Result<u64> {
+        let disk = self.open_for_slot(disk)?;
+
+        // Swap the backing while no request is in flight. Before activation,
+        // and after a reset, there is no worker and activation serves `disk`.
+        if let Err(error) = self.quiesce() {
+            self.resume()?;
+            return Err(error);
+        }
+        self.install(disk);
+        self.resume()?;
+        Ok(self.config.capacity)
+    }
+
+    /// Serve `disk` from this empty slot once the guest has reset the device.
+    ///
+    /// It is for a guest that moves in while it has another disk mounted from
+    /// this device, one that stayed on its old host. The guest must never take
+    /// the content of the new disk for that of the old one. A driver resets a
+    /// device before it uses it afresh, and nothing that knew the old disk
+    /// survives that. Until then every request fails with VIRTIO_BLK_S_IOERR.
+    /// The guest sees the capacity all along, so both disks have the same.
+    #[cfg(target_os = "linux")]
+    pub fn bind_at_reset(&mut self, disk: File) -> io::Result<u64> {
+        let disk = self.open_for_slot(disk)?;
+        self.config.capacity = disk.nsectors();
+        self.after_reset = Some(disk);
+        self.is_empty_slot = false;
+        Ok(self.config.capacity)
+    }
+
+    /// Opens a raw disk for this empty slot. The guest set up its queue from
+    /// the slot's limits, so a block device with others is refused.
+    #[cfg(target_os = "linux")]
+    fn open_for_slot(&self, disk: File) -> io::Result<DiskProperties> {
         if !self.is_empty_slot {
             return Err(io::Error::other(format!(
                 "block device {} is not an empty slot",
@@ -631,27 +671,29 @@ impl Block {
         if flags == -1 {
             return Err(io::Error::last_os_error());
         }
-        if flags & libc::O_ACCMODE != libc::O_RDWR
-            || flags & libc::O_DIRECT == 0
-            || !disk.metadata()?.file_type().is_block_device()
-        {
+        if flags & libc::O_ACCMODE != libc::O_RDWR || flags & libc::O_DIRECT == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "a bound disk must be a block device open read-write with O_DIRECT",
+                "a bound disk must be open read-write with O_DIRECT",
             ));
         }
-        let raw_block = Arc::new(RawBlock::new(disk.try_clone()?)?);
-        let discard_alignment = raw_block.logical_block_bytes();
-        let slot_alignment = u64::from(self.config.discard_sector_alignment) * SECTOR_SIZE;
-        if discard_alignment != slot_alignment {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "disk logical block size {discard_alignment} differs from slot {} ({slot_alignment})",
-                    self.id
-                ),
-            ));
-        }
+        let raw_block = if disk.metadata()?.file_type().is_block_device() {
+            let raw_block = RawBlock::new(disk.try_clone()?)?;
+            let discard_alignment = raw_block.logical_block_bytes();
+            let slot_alignment = u64::from(self.config.discard_sector_alignment) * SECTOR_SIZE;
+            if discard_alignment != slot_alignment {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "disk logical block size {discard_alignment} differs from slot {} ({slot_alignment})",
+                        self.id
+                    ),
+                ));
+            }
+            Some(Arc::new(raw_block))
+        } else {
+            None
+        };
         let image_id = DiskProperties::build_disk_image_id(&disk);
         let file_opts = StorageOpenOptions::new()
             .write(true)
@@ -666,7 +708,7 @@ impl Block {
             Arc::new(RwLock::new(image)),
             image_id,
             self.cache_type,
-            Some(raw_block.clone()),
+            raw_block,
         )?;
         if disk.nsectors() == 0 {
             return Err(io::Error::new(
@@ -674,24 +716,20 @@ impl Block {
                 "a bound disk must not be empty",
             ));
         }
+        Ok(disk)
+    }
 
-        // Swap the backing while no request is in flight. Before activation,
-        // and after a reset, there is no worker and activation serves `disk`.
-        if let Err(error) = self.quiesce() {
-            self.resume()?;
-            return Err(error);
-        }
+    #[cfg(target_os = "linux")]
+    fn install(&mut self, disk: DiskProperties) {
         self.config.capacity = disk.nsectors();
         self.disk_image = Arc::clone(&disk.file);
         self.disk_image_id = disk.image_id.clone();
-        self.raw_block = Some(raw_block);
+        self.raw_block = disk.raw_block.clone();
         self.is_empty_slot = false;
         match &self.worker {
             Some(worker) => worker.replace_disk(disk),
             None => self.disk = Some(disk),
         }
-        self.resume()?;
-        Ok(self.config.capacity)
     }
 
     /// Provides the ID of this block device.
@@ -852,6 +890,10 @@ impl VirtioDevice for Block {
             if let Err(e) = worker.stop() {
                 error!("error waiting for worker thread: {e:?}");
             }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(disk) = self.after_reset.take() {
+            self.install(disk);
         }
         self.device_state = DeviceState::Inactive;
         true
@@ -1097,6 +1139,49 @@ mod slot_tests {
         (mem.read_obj(status).unwrap(), bytes)
     }
 
+    /// Starts serving `queue` like a guest driver that just set it up.
+    fn activate(slot: &mut Block, mem: &GuestMemoryMmap, queue: &VirtQueue, kick: &Arc<EventFd>) {
+        slot.activate(
+            mem.clone(),
+            InterruptTransport::new(DummyIrqChip::new().into(), "slot".into()).unwrap(),
+            vec![DeviceQueue::new(queue.create_queue(), kick.clone())],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_disk_bound_at_reset_stays_out_of_reach_until_then() {
+        let image = TempFile::new().unwrap();
+        image.as_file().set_len(2 << 20).unwrap();
+        image.as_file().write_all_at(&[7; 4096], 0).unwrap();
+        let disk = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(image.as_path())
+            .unwrap();
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x100000)]).unwrap();
+        let kick = Arc::new(EventFd::new(0).unwrap());
+
+        let mut slot = Block::new_slot("slot".into(), 4096).unwrap();
+        assert_eq!(slot.bind_at_reset(disk).unwrap(), (2 << 20) / 512);
+        assert_eq!({ slot.config.capacity }, (2 << 20) / 512);
+        let before = VirtQueue::new(GuestAddress(0), &mem, 16);
+        activate(&mut slot, &mem, &before, &kick);
+        for _ in 0..2 {
+            let (status, _) = read_first_block(&mem, &before, &kick);
+            assert_eq!(status as u32, VIRTIO_BLK_S_IOERR);
+        }
+
+        assert!(slot.reset());
+        let after = VirtQueue::new(GuestAddress(0x20000), &mem, 16);
+        activate(&mut slot, &mem, &after, &kick);
+        let (status, data) = read_first_block(&mem, &after, &kick);
+        assert_eq!(status as u32, VIRTIO_BLK_S_OK);
+        assert_eq!(data, [7; 4096]);
+        slot.reset();
+    }
+
     #[test]
     #[ignore = "creates loop devices on a privileged Linux test host"]
     fn an_active_slot_serves_the_bound_disk_and_keeps_its_claim() {
@@ -1104,12 +1189,7 @@ mod slot_tests {
         let queue = VirtQueue::new(GuestAddress(0), &mem, 16);
         let kick = Arc::new(EventFd::new(0).unwrap());
         let mut slot = Block::new_slot("slot".into(), 4096).unwrap();
-        slot.activate(
-            mem.clone(),
-            InterruptTransport::new(DummyIrqChip::new().into(), "slot".into()).unwrap(),
-            vec![DeviceQueue::new(queue.create_queue(), kick.clone())],
-        )
-        .unwrap();
+        activate(&mut slot, &mem, &queue, &kick);
         assert_eq!(
             read_first_block(&mem, &queue, &kick).0 as u32,
             VIRTIO_BLK_S_IOERR
